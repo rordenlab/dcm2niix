@@ -1115,7 +1115,12 @@ nj_result_t njDecode(const void *jpeg, const int size) {
 				// APP0..APP15
 				int marker = nj.pos[-1];
 				njDecodeLength();
-				if (nj.length >= 5) {
+				// njDecodeLength() sets nj.error (and leaves nj.pos/nj.size put)
+				// when the marker length is truncated/overlong; honor it before the
+				// memcmp()s below, otherwise a short APP0/APP14 segment reads past
+				// the input buffer (heap-buffer-overflow). On success nj.length is
+				// already bounded by nj.size, so the 4/5/12-byte reads stay in range.
+				if (nj.error == NJ_OK && nj.length >= 5) {
 					if (marker == 0xE0 && memcmp(nj.pos, "JFIF", 4) == 0) {
 						nj.color_transform = 2; // YCbCr
 					} else if (marker == 0xEE && memcmp(nj.pos, "Adobe", 5) == 0 && nj.length >= 12) {
