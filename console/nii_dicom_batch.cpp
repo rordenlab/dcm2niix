@@ -12056,6 +12056,32 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 						if (nTR >= kMaxDTI4D)
 							break;
 					}
+				// Some scanners (e.g. GE Discovery LS dynamic PET) stamp every frame with
+				// one AcquisitionTime, which would make every FrameTimesStart identical
+				// (all 0). FrameReferenceTime still varies per frame. GE writes it as the
+				// frame start; other vendors use the midpoint or the DICOM Tave
+				// (PS3.3 C.8.9.4.1.5), so for them omit FrameTimesStart rather than
+				// write wrong values.
+				if ((dcmList[indx0].modality == kMODALITY_PT) && (seriesSec >= 0) && (nTR > 1) && (dti4D->frameReferenceTime[0] >= 0.0)) {
+					bool isSameOnset = true;
+					bool isFrtVaries = false;
+					for (int v = 1; v < nTR; v++) {
+						if (!isSameFloatGE(dti4D->volumeOnsetTime[v], dti4D->volumeOnsetTime[0]))
+							isSameOnset = false;
+						if (!isSameFloatGE(dti4D->frameReferenceTime[v], dti4D->frameReferenceTime[0]))
+							isFrtVaries = true;
+					}
+					if (isSameOnset && isFrtVaries) {
+						if (dcmList[indx0].manufacturer == kMANUFACTURER_GE) {
+							for (int v = 0; v < nTR; v++)
+								dti4D->volumeOnsetTime[v] = dti4D->frameReferenceTime[v] / 1000.0;
+							printWarning("PET frames share one AcquisitionTime: FrameTimesStart taken from FrameReferenceTime (0054,1300), which GE writes as frame start\n");
+						} else {
+							dti4D->volumeOnsetTime[0] = -1.0;
+							printWarning("PET frames share one AcquisitionTime: FrameTimesStart omitted (FrameReferenceTime convention is vendor specific)\n");
+						}
+					}
+				}
 				bool trVaries = false;
 				bool dayVaries = false;
 				float tr = -1.0;
