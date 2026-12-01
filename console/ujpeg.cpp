@@ -1115,7 +1115,7 @@ nj_result_t njDecode(const void *jpeg, const int size) {
 				// APP0..APP15
 				int marker = nj.pos[-1];
 				njDecodeLength();
-				if (nj.length >= 5) {
+				if (!nj.error && nj.length >= 5) {
 					if (marker == 0xE0 && memcmp(nj.pos, "JFIF", 4) == 0) {
 						nj.color_transform = 2; // YCbCr
 					} else if (marker == 0xEE && memcmp(nj.pos, "Adobe", 5) == 0 && nj.length >= 12) {
