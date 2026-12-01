@@ -1504,11 +1504,18 @@ bool csaIsPhaseMap(unsigned char buff[], int nItems) {
 			nifti_swap_4bytes(1, &itemCSA.xx2_Len);
 		if (itemCSA.xx2_Len > 0) {
 			char *cString = (char *)malloc(sizeof(char) * (itemCSA.xx2_Len + 1));
-			memcpy(cString, &buff[lPos], sizeof(itemCSA.xx2_Len)); // TPX memcpy(&cString, &buff[lPos], sizeof(cString));
+			if (cString == NULL) {
+				lPos += ((itemCSA.xx2_Len + 3) / 4) * 4;
+				continue; // skip on allocation failure, mirrors csaMultiFloat/csaMultiDouble
+			}
+			memcpy(cString, &buff[lPos], itemCSA.xx2_Len); // copy the item payload (xx2_Len bytes), not sizeof(the length field)
+			cString[itemCSA.xx2_Len] = '\0'; // NUL-terminate before strcmp, as the sibling CSA parsers do
 			lPos += ((itemCSA.xx2_Len + 3) / 4) * 4;
 			// printMessage(" %d item length %d = %s\n",lI, itemCSA.xx2_Len, cString);
-			if (strcmp(cString, "CC:ComplexAdd") == 0)
+			if (strcmp(cString, "CC:ComplexAdd") == 0) {
+				free(cString); // avoid leak on the match path
 				return true;
+			}
 			free(cString);
 		}
 	} // for each item
