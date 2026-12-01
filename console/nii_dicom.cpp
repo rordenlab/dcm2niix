@@ -1618,6 +1618,8 @@ int readCSAImageHeader(unsigned char *buff, int lLength, struct TCSAdata *CSA, i
 	int itemsOK;
 	float lFloats[7];
 	for (int lT = 1; lT <= lnTag; lT++) {
+		if ((lPos < 0) || (lPos + (int)sizeof(tagCSA) > lLength)) // issue 633: do not read a tag past the CSA value
+			break;
 		memcpy(&tagCSA, &buff[lPos], sizeof(tagCSA)); // read tag
 		lPos += sizeof(tagCSA);
 		// Storage order is always little-endian, so byte-swap required values if necessary
@@ -1679,6 +1681,8 @@ int readCSAImageHeader(unsigned char *buff, int lLength, struct TCSAdata *CSA, i
 			else if (strcmp(tagCSA.name, "PhaseEncodingDirectionPositive") == 0)
 				CSA->phaseEncodingDirectionPositive = (int)round(csaMultiFloat(&buff[lPos], 1, lFloats, &itemsOK));
 			for (int lI = 1; lI <= tagCSA.nitems; lI++) {
+				if ((lPos < 0) || (lPos + (int)sizeof(itemCSA) > lLength)) // issue 633: do not read an item past the CSA value
+					break;
 				memcpy(&itemCSA, &buff[lPos], sizeof(itemCSA));
 				lPos += sizeof(itemCSA);
 				// Storage order is always little-endian, so byte-swap required values if necessary
