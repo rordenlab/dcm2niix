@@ -7,6 +7,7 @@
 #include "print.h"
 #include <math.h>
 #include <stdbool.h> //requires VS 2015 or later
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -305,16 +306,49 @@ unsigned char *readEcat7(const char *fname, struct TDICOMdata *dcm, struct nifti
 		free(imgSlopes);
 		return NULL;
 	}
+	// Guard crafted/implausible dimensions. ECAT dims are int16 read from the
+	// file and are multiplied in `int` below for allocation sizes and loop
+	// bounds (x*y*z*bytesPerVoxel*num_vol, v*num_vox). Negative dims or a product
+	// that overflows that int math is undefined behavior and corrupts the sizes.
+	// Bound the voxel total so every later `int` product stays representable.
+	if ((ihdr.x_dimension < 1) || (ihdr.y_dimension < 1) || (ihdr.z_dimension < 1)) {
+		printMessage("Invalid ECAT image dimensions (%dx%dx%d)\n", ihdr.x_dimension, ihdr.y_dimension, ihdr.z_dimension);
+		fclose(f);
+		free(imgOffsets);
+		free(imgSlopes);
+		return NULL;
+	}
+	size_t voxPerVol = (size_t)ihdr.x_dimension * (size_t)ihdr.y_dimension * (size_t)ihdr.z_dimension;
+	if ((voxPerVol > (size_t)(INT_MAX / 4)) || ((size_t)num_vol > (size_t)(INT_MAX / 4) / voxPerVol)) {
+		printMessage("ECAT image too large (%zu voxels x %d volumes)\n", voxPerVol, num_vol);
+		fclose(f);
+		free(imgOffsets);
+		free(imgSlopes);
+		return NULL;
+	}
 	// load image data
 	unsigned char *img = NULL;
 	if ((isScaleFactorVaries) && (bytesPerVoxel == 2)) { // we need to convert volumes from 16-bit to 32-bit to preserve scaling factors
 		int num_vox = ihdr.x_dimension * ihdr.y_dimension * ihdr.z_dimension;
 		size_t bytesPerVolumeIn = (size_t)(num_vox * bytesPerVoxel); // bytesPerVoxel == 2
 		unsigned char *imgIn = (unsigned char *)malloc(bytesPerVolumeIn);
+		if (imgIn == NULL) {
+			fclose(f);
+			free(imgOffsets);
+			free(imgSlopes);
+			return NULL;
+		}
 		int16_t *img16i = (int16_t *)imgIn;
 		bytesPerVoxel = 4;
 		size_t bytesPerVolume = (size_t)(num_vox * bytesPerVoxel);
 		img = (unsigned char *)malloc((size_t)(bytesPerVolume * num_vol));
+		if (img == NULL) {
+			free(imgIn);
+			fclose(f);
+			free(imgOffsets);
+			free(imgSlopes);
+			return NULL;
+		}
 		float *img32 = (float *)img;
 		for (int v = 0; v < num_vol; v++) {
 			fseek(f, imgOffsets[v] * 512, SEEK_SET);
@@ -338,6 +372,12 @@ unsigned char *readEcat7(const char *fname, struct TDICOMdata *dcm, struct nifti
 	} else { // if isScaleFactorVaries else simple conversion
 		size_t bytesPerVolume = ihdr.x_dimension * ihdr.y_dimension * ihdr.z_dimension * bytesPerVoxel;
 		img = (unsigned char *)malloc(bytesPerVolume * num_vol);
+		if (img == NULL) {
+			fclose(f);
+			free(imgOffsets);
+			free(imgSlopes);
+			return NULL;
+		}
 		for (int v = 0; v < num_vol; v++) {
 			fseek(f, imgOffsets[v] * 512, SEEK_SET);
 			size_t sz = fread(&img[v * bytesPerVolume], 1, bytesPerVolume, f);
