@@ -281,6 +281,11 @@ static inline int read_DHT_and_build(DataStream *ds, HuffTable out[4][2]) {
 		int temp = ds_get8(ds);
 		int t = temp & 0x0F;
 		int c = (temp >> 4) & 0x0F;
+		// T.81 B.2.4.2: table destination Th is 0..3 and table class Tc is 0..1.
+		// out[] is HuffTable[4][2]; an out-of-range Th/Tc from a crafted DHT would
+		// index past it and corrupt memory (hb_huff_build_from_dht writes there).
+		if (t >= 4 || c >= 2)
+			return -1;
 		uint8_t counts16[16];
 		int total = 0;
 		for (int i = 0; i < 16; ++i) {
@@ -544,6 +549,10 @@ static int read_scan_header(DataStream *ds, ScanHeader *s) {
 	if (ds->idx >= ds->len)
 		return -1;
 	s->numComp = ds_get8(ds);
+	// T.81 B.2.3: Ns is 1..4. Reject 0 (calloc(0) followed by scan.components[0]
+	// accesses is a heap overflow) and absurd component counts.
+	if (s->numComp < 1 || s->numComp > 4)
+		return -1;
 	s->components = (ScanComponent *)calloc(s->numComp, sizeof(ScanComponent));
 	if (!s->components)
 		return -1;
@@ -552,6 +561,9 @@ static int read_scan_header(DataStream *ds, ScanHeader *s) {
 		int tmp = ds_get8(ds);
 		s->components[i].dcTabSel = (tmp >> 4) & 0xF;
 		s->components[i].acTabSel = tmp & 0xF;
+		// Lossless scans use only the DC table. Ignore the unused AC selector.
+		if (s->components[i].dcTabSel >= 4)
+			return -1;
 	}
 	s->selection = ds_get8(ds);
 	s->spectralEnd = ds_get8(ds);

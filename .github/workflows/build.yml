@@ -6,6 +6,8 @@ on:
 
 jobs:
   build:
+    permissions:
+      contents: read
     strategy:
       fail-fast: true  # Stop all builds if one fails
       matrix:
@@ -35,8 +37,8 @@ jobs:
       run: |
         DATE=$(date +'%d-%b-%Y')
         GITHASH=$(git rev-parse --short=7 HEAD)
-        if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-          GITTAG="_${{ github.ref_name }}"
+        if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          GITTAG="_${GITHUB_REF_NAME}"
         else
           GITTAG=""
         fi
@@ -84,12 +86,13 @@ jobs:
     - name: Build (macOS)
       if: matrix.name == 'mac'
       run: |
+        # Pin minimum macOS (Xcode otherwise targets the runner's OS): 10.15 Intel, 11.0 Apple Silicon
         # Build Intel version
-        cmake -Wno-dev -DCMAKE_OSX_ARCHITECTURES=x86_64 -DZLIB_IMPLEMENTATION=zlib-ng -DUSE_JPEGLS=ON -DUSE_OPENJPEG=GitHub -B intel
+        cmake -Wno-dev -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15 -DZLIB_IMPLEMENTATION=zlib-ng -DUSE_JPEGLS=ON -DUSE_OPENJPEG=GitHub -B intel
         cmake --build intel
         
         # Build ARM version
-        cmake -Wno-dev -DCMAKE_OSX_ARCHITECTURES=arm64 -DZLIB_IMPLEMENTATION=zlib-ng -DUSE_JPEGLS=ON -DUSE_OPENJPEG=GitHub -B apple
+        cmake -Wno-dev -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DZLIB_IMPLEMENTATION=zlib-ng -DUSE_JPEGLS=ON -DUSE_OPENJPEG=GitHub -B apple
         cmake --build apple
     
     - name: Package (macOS)
@@ -106,6 +109,26 @@ jobs:
         cp apple/bin/dcm2niix build_arm/bin/
         strip -Sx build_arm/bin/*
         7z a dcm2niix_mac_arm.zip ./build_arm/bin/*
+
+        # Package universal version (release asset)
+        mkdir -p build/bin
+        lipo -create -output build/bin/dcm2niix intel/bin/dcm2niix apple/bin/dcm2niix
+        strip -Sx build/bin/*
+        7z a dcm2niix_mac.zip ./build/bin/*
+
+    - name: Verify minimum macOS
+      if: matrix.name == 'mac'
+      run: |
+        set -e
+        for pair in x86_64:10.15 arm64:11.0; do
+          arch=${pair%%:*}; want=${pair#*:}
+          got=$(vtool -arch "$arch" -show-build build/bin/dcm2niix | awk '/minos/ {print $2}')
+          echo "$arch minos $got"
+          [ "$got" = "$want" ] || { echo "Expected $arch minos $want"; exit 1; }
+        done
+        build/bin/dcm2niix -h > /dev/null # -v exits 3
+        arch -x86_64 build/bin/dcm2niix -h > /dev/null
+
     
     - name: Upload artifact (Windows/Linux)
       if: matrix.name != 'mac'
@@ -127,3 +150,35 @@ jobs:
       with:
         name: mac-arm-artifact
         path: ${{ matrix.artifact_arm }}
+
+    - name: Upload artifact (macOS universal)
+      if: matrix.name == 'mac'
+      uses: actions/upload-artifact@v4
+      with:
+        name: mac-artifact
+        path: dcm2niix_mac.zip
+
+  # Separate job so only release publication holds a write token.
+  # AppVeyor publishes the Windows and Linux assets to the same release (force_update), so either may create it.
+  publish-mac:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: mac-artifact
+    - name: Publish macOS release asset
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # AppVeyor deploys only tags on master
+        STATUS=$(gh api "repos/$GITHUB_REPOSITORY/compare/master...$GITHUB_SHA" --jq .status)
+        if [ "$STATUS" != "identical" ] && [ "$STATUS" != "behind" ]; then
+          echo "Tag $GITHUB_REF_NAME is not on master ($STATUS): not publishing"
+          exit 0
+        fi
+        gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "version $(date +'%-d-%B-%Y') ($GITHUB_REF_NAME)" --notes "" || true
+        gh release upload "$GITHUB_REF_NAME" dcm2niix_mac.zip -R "$GITHUB_REPOSITORY" --clobber
