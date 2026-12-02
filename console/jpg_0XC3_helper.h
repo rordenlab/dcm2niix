@@ -561,8 +561,8 @@ static int read_scan_header(DataStream *ds, ScanHeader *s) {
 		int tmp = ds_get8(ds);
 		s->components[i].dcTabSel = (tmp >> 4) & 0xF;
 		s->components[i].acTabSel = tmp & 0xF;
-		// Td/Ta are 0..3; dcTabSel later indexes huffTables[4][2] in decode_unit().
-		if (s->components[i].dcTabSel >= 4 || s->components[i].acTabSel >= 4)
+		// Lossless scans use only the DC table. Ignore the unused AC selector.
+		if (s->components[i].dcTabSel >= 4)
 			return -1;
 	}
 	s->selection = ds_get8(ds);
