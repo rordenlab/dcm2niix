@@ -155,6 +155,13 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 	d.yDim = d.frame.yDim;
 	d.precision = d.frame.precision;
 	d.numComp = d.frame.numComp;
+	// Lossless JPEG (T.81) sample precision P is 2..16. Guard before it drives
+	// shift counts such as 1 << (precision - 1), which is undefined behavior for
+	// P == 0 (negative shift) or P >= 33 (shift >= width of int).
+	if (d.precision < 2 || d.precision > 16) {
+		err = "Unsupported precision (expected 2..16)";
+		goto done;
+	}
 	if (verbose)
 		printMessage("jpeg ISO 10918-1:1994 T.81 %d×%d %d-bits %d components\n", d.xDim, d.yDim, d.precision, d.numComp);
 	if (marker != 0xFFC3) {
