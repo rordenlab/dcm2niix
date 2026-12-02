@@ -2019,6 +2019,12 @@ static int nii_SaveBIDSX(char pathoutname[], struct TDICOMdata d, struct TDCMopt
 	}
 	fprintf(fp, "{\n");
 	switch (d.modality) {
+	case kMODALITY_RTDOSE:
+		fprintf(fp, "\t\"Modality\": \"RTDOSE\",\n");
+		break;
+	case kMODALITY_MG:
+		fprintf(fp, "\t\"Modality\": \"MG\",\n");
+		break;
 	case kMODALITY_CR:
 		fprintf(fp, "\t\"Modality\": \"CR\",\n");
 		break;
@@ -2121,6 +2127,15 @@ tse3d: T2*/
 		break;
 	case kMANUFACTURER_HYPERFINE:
 		fprintf(fp, "\t\"Manufacturer\": \"Hyperfine\",\n");
+		break;
+	case kMANUFACTURER_ELEKTA:
+		fprintf(fp, "\t\"Manufacturer\": \"Elekta\",\n");
+		break;
+	case kMANUFACTURER_VARIAN:
+		fprintf(fp, "\t\"Manufacturer\": \"Varian\",\n");
+		break;
+	case kMANUFACTURER_HOLOGIC:
+		fprintf(fp, "\t\"Manufacturer\": \"Hologic\",\n");
 		break;
 	case kMANUFACTURER_LEICA:
 		fprintf(fp, "\t\"Manufacturer\": \"Leica\",\n");
@@ -5394,6 +5409,12 @@ int nii_createFilename(struct TDICOMdata dcm, char *niiFilename, struct TDCMopts
 					strcat(outname, "Me");
 				else if (dcm.manufacturer == kMANUFACTURER_MRSOLUTIONS)
 					strcat(outname, "MR");
+				else if (dcm.manufacturer == kMANUFACTURER_ELEKTA)
+					strcat(outname, "El");
+				else if (dcm.manufacturer == kMANUFACTURER_VARIAN)
+					strcat(outname, "Va");
+				else if (dcm.manufacturer == kMANUFACTURER_HOLOGIC)
+					strcat(outname, "Ho");
 				else if (dcm.manufacturer == kMANUFACTURER_HYPERFINE)
 					strcat(outname, "Hy");
 				else
@@ -5459,6 +5480,12 @@ int nii_createFilename(struct TDICOMdata dcm, char *niiFilename, struct TDCMopts
 					strcat(outname, "Canon");
 				else if (dcm.manufacturer == kMANUFACTURER_GE)
 					strcat(outname, "GE");
+				else if (dcm.manufacturer == kMANUFACTURER_ELEKTA)
+					strcat(outname, "Elekta");
+				else if (dcm.manufacturer == kMANUFACTURER_VARIAN)
+					strcat(outname, "Varian");
+				else if (dcm.manufacturer == kMANUFACTURER_HOLOGIC)
+					strcat(outname, "Hologic");
 				else if (dcm.manufacturer == kMANUFACTURER_HYPERFINE)
 					strcat(outname, "Hyperfine");
 				else if (dcm.manufacturer == kMANUFACTURER_LEICA)
@@ -6181,7 +6208,7 @@ int nii_saveMGH(char *niiFilename, struct nifti_1_header hdr, unsigned char *im,
 		return EXIT_FAILURE;
 	}
 	mgh.dof = 0;
-	mgh.goodRASFlag = 1;
+	mgh.goodRASFlag = !d.isUncalibratedTomo;
 	float xmm = hdr.pixdim[1];
 	float ymm = hdr.pixdim[2];
 	float zmm = hdr.pixdim[3];
@@ -6319,8 +6346,9 @@ int nii_saveNRRD(char *niiFilename, struct nifti_1_header hdr, unsigned char *im
 		fprintf(fp, "dimension: %d\n", nDim + 1); // RGB is first dimension
 	else
 		fprintf(fp, "dimension: %d\n", nDim);
-	// space tag
-	fprintf(fp, "space: right-anterior-superior\n");
+	// space tag: omitted for uncalibrated tomosynthesis, which has no scanner coordinates
+	if (!d.isUncalibratedTomo)
+		fprintf(fp, "space: right-anterior-superior\n");
 	// sizes tag
 	fprintf(fp, "sizes:");
 	if (hdr.datatype == DT_RGB24)
@@ -6352,18 +6380,20 @@ int nii_saveNRRD(char *niiFilename, struct nifti_1_header hdr, unsigned char *im
 		fprintf(fp, "data file: %s\n", basefname);
 	} else
 		fprintf(fp, "encoding: raw\n");
-	fprintf(fp, "space units: \"mm\" \"mm\" \"mm\"\n");
-	// origin
-	fprintf(fp, "space origin: (%g,%g,%g)\n", hdr.srow_x[3], hdr.srow_y[3], hdr.srow_z[3]);
-	// space directions:
-	fprintf(fp, "space directions:%s (%g,%g,%g) (%g,%g,%g) (%g,%g,%g)", rgbNoneStr, hdr.srow_x[0], hdr.srow_y[0], hdr.srow_z[0],
-			hdr.srow_x[1], hdr.srow_y[1], hdr.srow_z[1], hdr.srow_x[2], hdr.srow_y[2], hdr.srow_z[2]);
-	n = 3;
-	while (n < nDim) {
-		fprintf(fp, " none");
-		n++;
+	if (!d.isUncalibratedTomo) {
+		fprintf(fp, "space units: \"mm\" \"mm\" \"mm\"\n");
+		// origin
+		fprintf(fp, "space origin: (%g,%g,%g)\n", hdr.srow_x[3], hdr.srow_y[3], hdr.srow_z[3]);
+		// space directions:
+		fprintf(fp, "space directions:%s (%g,%g,%g) (%g,%g,%g) (%g,%g,%g)", rgbNoneStr, hdr.srow_x[0], hdr.srow_y[0], hdr.srow_z[0],
+				hdr.srow_x[1], hdr.srow_y[1], hdr.srow_z[1], hdr.srow_x[2], hdr.srow_y[2], hdr.srow_z[2]);
+		n = 3;
+		while (n < nDim) {
+			fprintf(fp, " none");
+			n++;
+		}
+		fprintf(fp, "\n");
 	}
-	fprintf(fp, "\n");
 	// centerings tag
 	if (hdr.dim[0] < 4) //*check RGB, more dims
 		fprintf(fp, "centerings:%s cell cell cell\n", rgbNoneStr);
@@ -11688,13 +11718,13 @@ static int seriesListJSONAppend(int nConvert, struct TDCMsort dcmSort[], struct 
 		snprintf(crc, sizeof(crc), "%u", d->seriesUidCrc);
 	else
 		snprintf(crc, sizeof(crc), "%.1f", crcValue);
-	const char *modality[] = {"", "CR", "CT", "MR", "PT", "US", "SEG"}; // kMODALITY_* order
+	const char *modality[] = {"", "CR", "CT", "MR", "PT", "US", "SEG", "RTDOSE", "MG"}; // kMODALITY_* order
 	cJSON *o = cJSON_CreateObject();
 	cJSON_AddStringToObject(o, "CRC", crc);
 	cJSON_AddNumberToObject(o, "SeriesNumber", (double)d->seriesNum);
 	cJSON_AddStringToObject(o, "SeriesDescription", d->seriesDescription);
 	cJSON_AddStringToObject(o, "ProtocolName", d->protocolName);
-	if ((d->modality > 0) && (d->modality <= kMODALITY_SEG))
+	if ((d->modality > 0) && (d->modality <= kMODALITY_MG))
 		cJSON_AddStringToObject(o, "Modality", modality[d->modality]);
 	cJSON_AddStringToObject(o, "Manufacturer", mrsManufacturerStr(d->manufacturer));
 	cJSON_AddStringToObject(o, "ImageType", d->imageType);
@@ -11914,6 +11944,8 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		printWarning("Variance of DICOM slope/intercept is being ignored due to use of the `-p o` option.\n");
 		iVaries = false;
 	}
+	if ((dcmList[indx].modality == kMODALITY_RTDOSE) && ((opts.saveFormat == kSaveFormatMGH) || (opts.saveFormat == kSaveFormatNRRD)))
+		iVaries = true; // MGH has no scaling field and NRRD readers ignore oldmin/oldmax: store dose as float; after -p overrides
 	unsigned char *img = nii_loadImgXL(nameList->str[indx], &hdr0, dcmList[indx], iVaries, opts.compressFlag, opts.isVerbose, dti4D);
 	if (strlen(opts.imageComments) > 0) {
 		for (int i = 0; i < 24; i++)
@@ -12293,7 +12325,7 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 					} // imageNum not sequential
 				} // dx varies
 			} // not 4D
-			if ((hdr0.dim[4] > 0) && (dxVaries) && (dx == 0.0) && ((dcmList[dcmSort[0].indx].manufacturer == kMANUFACTURER_UNKNOWN) || (dcmList[dcmSort[0].indx].manufacturer == kMANUFACTURER_GE) || (dcmList[dcmSort[0].indx].manufacturer == kMANUFACTURER_PHILIPS))) { // Niels Janssen has provided GE sequential multi-phase acquisitions that also require swizzling
+			if ((hdr0.dim[4] > 0) && (dxVaries) && (dx == 0.0) && (usesGenericGeometry(dcmList[dcmSort[0].indx].manufacturer) || (dcmList[dcmSort[0].indx].manufacturer == kMANUFACTURER_GE) || (dcmList[dcmSort[0].indx].manufacturer == kMANUFACTURER_PHILIPS))) { // Niels Janssen has provided GE sequential multi-phase acquisitions that also require swizzling
 				swapDim3Dim4(hdr0.dim[3], hdr0.dim[4], dcmSort);
 				dx = intersliceDistance(dcmList[dcmSort[0].indx], dcmList[dcmSort[1].indx]);
 				if (opts.isVerbose)
@@ -12861,7 +12893,7 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		hdr0.qoffset_y = rawQform[4];
 		hdr0.qoffset_z = rawQform[5];
 	}
-	if (dcmList[indx0].gantryTilt != 0.0) {
+	if ((dcmList[indx0].gantryTilt != 0.0) && (!dcmList[indx0].isUncalibratedTomo)) { // tilt/spacing writers would restore scanner transforms
 		setQSForm(&hdr0, sForm, true);
 		// if (dcmList[indx0].isResampled) { //we no detect based on image orientation https://github.com/rordenlab/dcm2niix/issues/253
 		//  printMessage("Tilt correction skipped: 0008,2111 reports RESAMPLED\n");
@@ -12875,6 +12907,8 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 	if ((sliceMMarray != NULL) && (!isSetOrtho)) {
 		if (dcmList[indx0].isResampled) {
 			printMessage("Slice thickness correction skipped: 0008,2111 reports RESAMPLED\n");
+		} else if (dcmList[indx0].isUncalibratedTomo) {
+			printMessage("Slice thickness correction skipped: uncalibrated tomosynthesis\n");
 		} else if (!opts.isEquidistantCorrect)
 			printMessage("Slice thickness correction skipped\n");
 		else
@@ -13027,6 +13061,9 @@ static const char *mrsManufacturerStr(int m) {
 	case kMANUFACTURER_PHILIPS: return "Philips";
 	case kMANUFACTURER_UIH: return "UIH";
 	case kMANUFACTURER_CANON: return "Canon";
+	case kMANUFACTURER_ELEKTA: return "Elekta";
+	case kMANUFACTURER_VARIAN: return "Varian";
+	case kMANUFACTURER_HOLOGIC: return "Hologic";
 	case kMANUFACTURER_BRUKER: return "Bruker";
 	default: return "";
 	}
@@ -14506,6 +14543,8 @@ segExit:
 }
 
 int saveDcm2Nii(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata dcmList[], struct TSearchList *nameList, struct TDCMopts opts, struct TDTI4D *dti4D) {
+	if (nConvert > 0 && dcmList[dcmSort[0].indx].modality == kMODALITY_RTDOSE && !dcmList[dcmSort[0].indx].isValid)
+		return EXIT_FAILURE; // single-file mode also calls the writer for invalid headers
 	// MRS dispatch: a series of MR Spectroscopy DICOMs uses its own pipeline
 	// (FID extraction + complex-valued 5D output). The image-data branch
 	// below assumes scalar pixel data and would mangle the FID.
@@ -14849,6 +14888,10 @@ bool isSameSet(struct TDICOMdata d1, struct TDICOMdata d2, struct TDCMopts *opts
 		return false; // do not stack raw and derived image types
 	if (d1.isNoRF != d2.isNoRF)
 		return false; // do not stack RF-off (noise) volumes with imaging volumes
+	if ((d1.modality == kMODALITY_RTDOSE) && (strcmp(d1.instanceUID, d2.instanceUID) != 0))
+		return false; // each RT Dose object is a complete grid with its own geometry and units
+	if (d1.isUncalibratedTomo != d2.isUncalibratedTomo)
+		return false; // calibration is read from the first file only
 	bool isForceStackSeries = false;
 	if ((opts->isForceStackDCE) && (d1.isStackableSeries) && (d2.isStackableSeries) && (d1.seriesNum != d2.seriesNum)) {
 		if (!warnings->forceStackSeries)
@@ -15757,8 +15800,11 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 		int ii = crcSort[i].indx;
 		if (dcmList[ii].converted2NII)
 			continue;
-		if (!dcmList[ii].isValid)
+		if (!dcmList[ii].isValid) {
+			if ((dcmList[ii].modality == kMODALITY_RTDOSE) && (dcmList[ii].imageStart > 0) && ((opts->numSeries == 0) || ((opts->numSeries > 0) && isSeriesSelected(&dcmList[ii], -1, *opts))))
+				convertError = true; // rejected dose grid: report partial conversion (DVH-only and unselected series excluded)
 			continue;
+		}
 
 #ifdef USING_DCM2NIIXFSWRAPPER
 		if (opts->numSeries > 0) {

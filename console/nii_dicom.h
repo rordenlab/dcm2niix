@@ -86,6 +86,13 @@ static const int kMaxDTI4D = kMaxSlice2D; // issue460: maximum number of DTI dir
 #define kMANUFACTURER_MRSOLUTIONS 10
 #define kMANUFACTURER_HYPERFINE 11
 #define kMANUFACTURER_LEICA 12
+#define kMANUFACTURER_ELEKTA 13
+#define kMANUFACTURER_VARIAN 14
+#define kMANUFACTURER_HOLOGIC 15
+
+static inline bool usesGenericGeometry(int manufacturer) {
+	return manufacturer == kMANUFACTURER_UNKNOWN || manufacturer == kMANUFACTURER_ELEKTA || manufacturer == kMANUFACTURER_VARIAN || manufacturer == kMANUFACTURER_HOLOGIC;
+}
 
 // note: note a complete modality list, e.g. XA,PX, etc
 #define kMODALITY_UNKNOWN 0
@@ -95,6 +102,8 @@ static const int kMaxDTI4D = kMaxSlice2D; // issue460: maximum number of DTI dir
 #define kMODALITY_PT 4
 #define kMODALITY_US 5
 #define kMODALITY_SEG 6
+#define kMODALITY_RTDOSE 7
+#define kMODALITY_MG 8
 
 // PartialFourierDirection 0018,9036
 #define kPARTIAL_FOURIER_DIRECTION_UNKNOWN 0
@@ -338,7 +347,7 @@ struct TDICOMdata {
 	// would reflect whichever file was parsed last. Issue #877.
 	struct TDeIDCodeSequence *deID_CS;
 	struct TCSAdata CSA;
-	bool isYBRfull, isDeepLearning, isVariableFlipAngle, isQuadruped, isRealIsPhaseMapHz, isPrivateCreatorRemap, isHasOverlay, isEPI, isIR, isPartialFourier, isDiffusion, isVectorFromBMatrix, isRawDataStorage, isMicroscopy, isGrayscaleSoftcopyPresentationState, isStackableSeries, isCoilVaries, isNonParallelSlices, isBVecWorldCoordinates, isImagesInAcqGE, isSegamiOasis, isXA10A, isXA, isScaleOrTEVaries, isScaleVariesEnh, isDerived, isXRay, isMultiEcho, isValid, is3DAcq, is2DAcq, isExplicitVR, isLittleEndian, isPlanarRGB, isSigned, isHasPhase, isHasImaginary, isHasReal, isHasMagnitude, isHasMixed, isFloat, isResampled, isLocalizer, isXAPhysio, isCMRRPhysio, isMRS, isMrsRef, isNoRF;
+	bool isYBRfull, isDeepLearning, isVariableFlipAngle, isQuadruped, isRealIsPhaseMapHz, isPrivateCreatorRemap, isHasOverlay, isEPI, isIR, isPartialFourier, isDiffusion, isVectorFromBMatrix, isRawDataStorage, isMicroscopy, isUncalibratedTomo, isGrayscaleSoftcopyPresentationState, isStackableSeries, isCoilVaries, isNonParallelSlices, isBVecWorldCoordinates, isImagesInAcqGE, isSegamiOasis, isXA10A, isXA, isScaleOrTEVaries, isScaleVariesEnh, isDerived, isXRay, isMultiEcho, isValid, is3DAcq, is2DAcq, isExplicitVR, isLittleEndian, isPlanarRGB, isSigned, isHasPhase, isHasImaginary, isHasReal, isHasMagnitude, isHasMixed, isFloat, isResampled, isLocalizer, isXAPhysio, isCMRRPhysio, isMRS, isMrsRef, isNoRF;
 	int xaPhysioOffset, xaPhysioBytes; // file offset and length of the (7FE1,1010) physio payload (gzip-XML when isXAPhysio, raw VE11C blob when isCMRRPhysio)
 	int dataPointColumns;			   // MRS only: (0028,9002) SpectroscopyAcquisitionDataColumns (complex points per FID)
 	double spectralWidth;			   // MRS only: (0018,9052) SpectralWidth in Hz; dwell time = 1/spectralWidth (s). TransmitterFrequency (0018,9098 MHz) reuses imagingFrequency.

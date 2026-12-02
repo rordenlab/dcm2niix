@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <sys/stat.h> // discriminate files from folders
 #include <sys/types.h>
 #ifndef USING_DCM2NIIXFSWRAPPER
@@ -1229,6 +1230,7 @@ struct TDICOMdata clear_dicom_data() {
 	d.xaPhysioOffset = 0;
 	d.xaPhysioBytes = 0;
 	d.isMicroscopy = false;
+	d.isUncalibratedTomo = false;
 	d.isPartialFourier = false;
 	d.isIR = false;
 	d.isEPI = false;
@@ -1641,6 +1643,12 @@ int dcmStrManufacturer(const int lByteLength, unsigned char lBuffer[]) { // read
 		ret = kMANUFACTURER_HYPERFINE;
 	if ((toupper(cString[0]) == 'L') && (toupper(cString[1]) == 'E'))
 		ret = kMANUFACTURER_LEICA;
+	if (strncasecmp(cString, "Elekta", 6) == 0)
+		ret = kMANUFACTURER_ELEKTA;
+	if (strncasecmp(cString, "Varian", 6) == 0)
+		ret = kMANUFACTURER_VARIAN;
+	if (strncasecmp(cString, "Hologic", 7) == 0)
+		ret = kMANUFACTURER_HOLOGIC;
 
 	// if (ret == kMANUFACTURER_UNKNOWN) //reduce verbosity: single warning for series : Unable to determine manufacturer (0008,0070)
 	//	printWarning("Unknown manufacturer %s\n", cString);
@@ -2411,9 +2419,12 @@ void dcmMultiFloat(int lByteLength, char lBuffer[], int lnFloats, float *lFloats
 	int f = 0, lStart = 0;
 	bool isOK = false;
 	for (int i = 0; i <= lByteLength; i++) {
-		if ((lBuffer[i] >= '0') && (lBuffer[i] <= '9'))
+		if ((cString[i] >= '0') && (cString[i] <= '9'))
 			isOK = true;
-		if ((isOK) && ((i == (lByteLength)) || (lBuffer[i] == '/') || (lBuffer[i] == ' ') || (lBuffer[i] == '\\'))) {
+		bool isSep = (i == lByteLength) || (cString[i] == '/') || (cString[i] == ' ') || (cString[i] == '\\');
+		if (isSep && !isOK)
+			lStart = i + 1; // DS padding before a delimiter ("1  \\2") must not start the next token
+		if ((isOK) && (isSep)) {
 			snprintf(temp, i - lStart + 1, "%s", &cString[lStart]);
 			// printMessage("dcmMultiFloat %s\n",temp);
 			if (f < lnFloats) {
@@ -2475,7 +2486,7 @@ int headerDcm2Nii(struct TDICOMdata d, struct nifti_1_header *h, bool isComputeS
 	else if ((d.bitsAllocated == 32) && (d.isFloat))
 		h->datatype = DT_FLOAT32;
 	else if (d.bitsAllocated == 32)
-		h->datatype = DT_INT32;
+		h->datatype = (d.modality == kMODALITY_RTDOSE && !d.isSigned) ? NIFTI_TYPE_UINT32 : DT_INT32;
 	else if ((d.bitsAllocated == 64) && (d.isFloat))
 		h->datatype = DT_FLOAT64;
 	else {
@@ -2490,7 +2501,7 @@ int headerDcm2Nii(struct TDICOMdata d, struct nifti_1_header *h, bool isComputeS
 	}
 	// next items listed as unused in NIfTI format, but zeroed for consistency across runs
 	h->extents = 0;
-	h->session_error = kSessionOK;
+	h->session_error = d.isUncalibratedTomo ? kSessionBadMatrix : kSessionOK;
 	h->glmin = 0;	  // unused, but make consistent
 	h->glmax = 0;	  // unused, but make consistent
 	h->regular = 114; // in legacy Analyze this was always 114
@@ -2543,7 +2554,7 @@ int headerDcm2Nii(struct TDICOMdata d, struct nifti_1_header *h, bool isComputeS
 	h->toffset = 0;
 	h->intent_code = NIFTI_INTENT_NONE;
 	h->dim_info = 0; // Freq, Phase and Slice all unknown
-	h->xyzt_units = NIFTI_UNITS_MM + NIFTI_UNITS_SEC;
+	h->xyzt_units = (d.isUncalibratedTomo ? NIFTI_UNITS_UNKNOWN : NIFTI_UNITS_MM) + NIFTI_UNITS_SEC;
 	h->slice_duration = 0; // avoid +inf/-inf, NaN
 	h->intent_p1 = 0;	   // avoid +inf/-inf, NaN
 	h->intent_p2 = 0;	   // avoid +inf/-inf, NaN
@@ -3970,6 +3981,10 @@ unsigned char *nii_iVaries(unsigned char *img, struct nifti_1_header *hdr, struc
 		int16_t *img16i = (int16_t *)img;
 		for (int i = 0; i < nVox; i++)
 			img32[i] = img16i[i];
+	} else if (hdr->datatype == NIFTI_TYPE_UINT32) {
+		uint32_t *samples = (uint32_t *)img;
+		for (int i = 0; i < nVox; i++)
+			img32[i] = (float)samples[i];
 	} else if (hdr->datatype == DT_INT32) {
 		int32_t *img32i = (int32_t *)img;
 		for (int i = 0; i < nVox; i++)
@@ -5533,6 +5548,47 @@ int compareTDCMdimRev(void const *item1, void const *item2) {
 	return 0;
 } // compareTDCMdimRev()
 
+// RT Dose admission: row and column must be unit length and orthogonal, or the affine shears.
+static bool isOrthonormalIOP(const float *o) {
+	vec3 row = setVec3(o[1], o[2], o[3]), col = setVec3(o[4], o[5], o[6]);
+	return fabs(dotProduct(row, row) - 1.0f) < 0.01f && fabs(dotProduct(col, col) - 1.0f) < 0.01f && fabs(dotProduct(row, col)) < 0.01f;
+}
+
+// NIfTI can represent either DICOM offset convention if every plane fits a single affine.
+static float doseGridStep(const unsigned char *data, size_t length, int frames, const TDICOMdata &d) {
+	if (frames < 2 || frames > 32767 || length > (size_t)frames * 18)
+		return NAN;
+	while (length > 0 && (data[length - 1] == ' ' || data[length - 1] == '\0'))
+		length--; // DS pad: space per standard, NUL from some writers
+	std::string text((const char *)data, length);
+	const char *p = text.c_str();
+	const char *last = strrchr(p, '\\');
+	if (!last)
+		return NAN;
+	double first = strtod(p, NULL);
+	if (first != 0.0 && !(fabs(first - d.patientPosition[3]) < 0.001 &&
+		fabs(d.orient[1] - 1) < 1e-4 && fabs(d.orient[2]) < 1e-4 && fabs(d.orient[3]) < 1e-4 &&
+		fabs(d.orient[4]) < 1e-4 && fabs(d.orient[5] - 1) < 1e-4 && fabs(d.orient[6]) < 1e-4))
+		return NAN;
+	double step = (strtod(last + 1, NULL) - first) / (frames - 1);
+	if (!isfinite(step) || step == 0.0)
+		return NAN;
+	for (int i = 0; i < frames; i++) {
+		char *end;
+		double offset = strtod(p, &end);
+		if (end == p || !isfinite(offset) || fabs(offset - (first + i * step)) > fmin(0.001, fabs(step) * 0.25))
+			return NAN;
+		while (*end == ' ')
+			end++; // DS values may be space padded before the delimiter
+		if (i == frames - 1)
+			return end == text.c_str() + length ? (float)step : NAN;
+		if (*end != '\\')
+			return NAN;
+		p = end + 1;
+	}
+	return NAN;
+}
+
 struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D *dti4D) {
 	// struct TDICOMdata readDICOMv(char * fname, int isVerbose, int compressFlag, struct TDTI4D *dti4D) {
 	int isVerbose = prefs->isVerbose;
@@ -5632,6 +5688,11 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	// DEFINE DICOM TAGS
 #define kUnused 0x0001 + (0x0001 << 16)
 #define kStart 0x0002 + (0x0000 << 16)
+#define kSOPClassUID 0x0008 + (0x0016 << 16)
+#define kDoseUnits 0x3004 + (0x0002 << 16)
+#define kGridFrameOffsetVector 0x3004 + (0x000C << 16)
+#define kDoseGridScaling 0x3004 + (0x000E << 16)
+#define kDVHSequence 0x3004 + (0x0050 << 16)
 #define kMediaStorageSOPClassUID 0x0002 + (0x0002 << 16)
 #define kMediaStorageSOPInstanceUID 0x0002 + (0x0003 << 16)
 #define kTransferSyntax 0x0002 + (0x0010 << 16)
@@ -6048,6 +6109,8 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	// int numFirstPatientPosition = 0;
 	int nDimIndxVal = -1; // tracks Philips kDimensionIndexValues
 	bool isParametricMap = false;
+	bool isRTDose = false, isBreastTomo = false, isDVHSeen = false, isXYSpacingPartial = false;
+	float doseScale = NAN, doseStep = NAN;
 	int nPMChannel = 0; // -1: unusable
 	int pmFrame = 0;
 	int locationsInAcquisitionGE = 0;
@@ -6258,7 +6321,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			if (sqDepth < segIdDepth)
 				segIdDepth = -1;
 			// if we leave the folder MREchoSequence 0018,9114
-			if ((nDimIndxVal > 0) && ((d.manufacturer == kMANUFACTURER_UNKNOWN) || (d.manufacturer == kMANUFACTURER_MEDISO) || (d.manufacturer == kMANUFACTURER_CANON) || (d.manufacturer == kMANUFACTURER_BRUKER) || (d.manufacturer == kMANUFACTURER_PHILIPS)) && (sqDepth00189114 >= sqDepth)) {
+			if ((nDimIndxVal > 0) && (usesGenericGeometry(d.manufacturer) || (d.manufacturer == kMANUFACTURER_MEDISO) || (d.manufacturer == kMANUFACTURER_CANON) || (d.manufacturer == kMANUFACTURER_BRUKER) || (d.manufacturer == kMANUFACTURER_PHILIPS)) && (sqDepth00189114 >= sqDepth)) {
 				sqDepth00189114 = -1; // triggered
 				//  d.aslFlags = kASL_FLAG_PHILIPS_LABEL; kASL_FLAG_PHILIPS_LABEL
 				// printf("issue809 %d %d %d\n", inStackPositionNumber, philMRImageDiffBValueNumber, gradientOrientationNumberPhilips);
@@ -6652,7 +6715,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			}
 			// see if this is known private vendor tag
 			privateCreatorRemap = 0;
-			char privateCreator[kDICOMStr];
+			char privateCreator[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], privateCreator);
 			//
 			int s_len = strlen(privateCreator);
@@ -6762,9 +6825,16 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case 0x0008 + (0x1115 << 16): // ReferencedSeriesSequence, top level or inside (0008,1200) for other studies
 			sqDepthRefSeries = sqDepth;
 			break;
+		case kSOPClassUID:
 		case kMediaStorageSOPClassUID: {
-			char mediaUID[kDICOMStr];
+			if (sqDepth != 0)
+				break;
+			char mediaUID[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], mediaUID);
+			isRTDose = strcmp(mediaUID, "1.2.840.10008.5.1.4.1.1.481.2") == 0;
+			isBreastTomo = strcmp(mediaUID, "1.2.840.10008.5.1.4.1.1.13.1.3") == 0;
+			if (groupElement == (kSOPClassUID))
+				break;
 			// Philips "XX_" files
 			// see https://github.com/rordenlab/dcm2niix/issues/328
 			if (strstr(mediaUID, "1.2.840.10008.5.1.4.1.1.66.4") != NULL) // Segmentation Storage
@@ -6812,7 +6882,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		}
 		case kTransferSyntax: {
 			// if (sqDepth04000561 >= 0) break;
-			char transferSyntax[kDICOMStr];
+			char transferSyntax[kDICOMStr] = "";
 			strcpy(transferSyntax, "");
 			dcmStr(lLength, &buffer[lPos], transferSyntax);
 			strcpy(d.transferSyntax, transferSyntax);
@@ -6882,7 +6952,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		} //{} provide scope for variable 'transferSyntax
 		case kImplementationVersionName: {
-			char impTxt[kDICOMStr];
+			char impTxt[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], impTxt);
 			int slen = (int)strlen(impTxt);
 			if ((slen > 5) && (strstr(impTxt, "MATLAB") != NULL))
@@ -6893,7 +6963,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		}
 		case kSourceApplicationEntityTitle: {
-			char saeTxt[kDICOMStr];
+			char saeTxt[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], saeTxt);
 			int slen = (int)strlen(saeTxt);
 			if ((slen < 5) || (strstr(saeTxt, "oasis") == NULL))
@@ -6902,7 +6972,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		}
 		/* case kSpecificCharacterSet : {
-			char charTxt[kDICOMStr];
+			char charTxt[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], charTxt);
 			//issue878 dcm_qa_uih is ISO_IR 192 aka  UTF-8 !
 			if (strcmp(charTxt, "ISO_IR 100") != 0) {
@@ -7010,11 +7080,12 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		}
 		case kAcquisitionDate:
 			char acquisitionDateTxt[kDICOMStr];
+			acquisitionDateTxt[0] = '\0'; // dcmStr leaves an empty value unwritten
 			dcmStr(lLength, &buffer[lPos], acquisitionDateTxt);
 			d.acquisitionDate = atof(acquisitionDateTxt);
 			break;
 		case kAcquisitionDateTime:
-			// char acquisitionDateTimeTxt[kDICOMStr];
+			// char acquisitionDateTimeTxt[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], acquisitionDateTimeTxt);
 			// printMessage("%s\n",acquisitionDateTimeTxt);
 			break;
@@ -7050,6 +7121,8 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 				isNeologica = true;
 			break;
 		case kModality:
+			if (sqDepth == 0 && lLength == 2 && memcmp(&buffer[lPos], "MG", 2) == 0)
+				d.modality = kMODALITY_MG;
 			if (lLength < 2)
 				break;
 			if ((buffer[lPos] == 'C') && (toupper(buffer[lPos + 1]) == 'R'))
@@ -7146,7 +7219,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 				{"MIXED", kMRWeightingMixed, false},
 				{"OTHER", kMRWeightingOther, false},
 			};
-			char acqContrast[kDICOMStr];
+			char acqContrast[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], acqContrast);
 			for (size_t i = 0; i < sizeof(kAcqContrastMap) / sizeof(kAcqContrastMap[0]); i++) {
 				if (strcmp(acqContrast, kAcqContrastMap[i].cs) == 0) {
@@ -7159,7 +7232,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		}
 		case kAcquisitionTime: {
-			char acquisitionTimeTxt[kDICOMStr];
+			char acquisitionTimeTxt[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], acquisitionTimeTxt);
 			d.acquisitionTime = atof(acquisitionTimeTxt);
 			if ((d.manufacturer != kMANUFACTURER_UIH) || (acquisitionTimesGE_UIH >= kMaxEPI3D))
@@ -7170,7 +7243,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		}
 		/*case kContentTime: {
-			char contentTimeTxt[kDICOMStr];
+			char contentTimeTxt[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], contentTimeTxt);
 			d.contentTime = atof(contentTimeTxt);
 		}*/
@@ -7204,7 +7277,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			dcmStr(lLength, &buffer[lPos], d.patientName);
 			break;
 		case kAnatomicalOrientationType: {
-			char aotTxt[kDICOMStr]; // ftp://dicom.nema.org/MEDICAL/dicom/2015b/output/chtml/part03/sect_C.7.6.2.html#sect_C.7.6.2.1.1
+			char aotTxt[kDICOMStr] = ""; // ftp://dicom.nema.org/MEDICAL/dicom/2015b/output/chtml/part03/sect_C.7.6.2.html#sect_C.7.6.2.1.1
 			dcmStr(lLength, &buffer[lPos], aotTxt);
 			int slen = (int)strlen(aotTxt);
 			if ((slen < 9) || (strstr(aotTxt, "QUADRUPED") == NULL))
@@ -7268,7 +7341,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			}
 			// localizer used in many non-scout images, see https://ancplaboldenburg.github.io/bids_manager_documentation/
 			/*
-			char codeMeaningStr[kDICOMStr];
+			char codeMeaningStr[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], codeMeaningStr);
 			for (int i = 0; codeMeaningStr[i] != '\0'; i++)
 				codeMeaningStr[i] = toupper(codeMeaningStr[i]);
@@ -7350,7 +7423,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		case kDerivationDescription: {
 			// strcmp(transferSyntax, "1.2.840.10008.1.2")
-			char derivationDescription[kDICOMStr];
+			char derivationDescription[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], derivationDescription); // strcasecmp, strcmp
 			if (strcasecmp(derivationDescription, "MEDCOM_RESAMPLED") == 0)
 				d.isResampled = true;
@@ -7475,7 +7548,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		/*case kFrameAcquisitionDateTime: {
 			//(0018,9074) DT [20190621095516.140000] YYYYMMDDHHMMSS
 			//see https://github.com/rordenlab/dcm2niix/issues/303
-			char dateTime[kDICOMStr];
+			char dateTime[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], dateTime);
 			double dTime = DateTimeToTime(dateTime);
 			printf("%s\t FrameAcquisitionDateTime %0.4f \n", dateTime, dTime);
@@ -7516,7 +7589,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			set_directionality0018_9075(&volDiffusion, (&buffer[lPos]));
 			if ((d.manufacturer != kMANUFACTURER_PHILIPS) || (lLength < 10))
 				break;
-			char dir[kDICOMStr];
+			char dir[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], dir);
 			if (strcmp(dir, "ISOTROPIC") == 0)
 				isPhilipsDerived = true;
@@ -7712,7 +7785,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kInternalPulseSequenceNameGE: { // LO 'EPI'(gradient echo)/'EPI2'(spin echo):
 			if (d.manufacturer != kMANUFACTURER_GE)
 				break;
-			char epiStr[kDICOMStr];
+			char epiStr[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], epiStr);
 			strcat(d.phaseEncodingDirectionDisplayedUIH, epiStr); // overload
 			if ((d.epiVersionGE < kGE_EPI_PEPOLAR_FWD) && (strcmp(epiStr, "EPI") == 0)) {
@@ -7768,7 +7841,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			}
 			patientPositionNum++;
 			isAtFirstPatientPosition = true;
-			// char dx[kDICOMStr];
+			// char dx[kDICOMStr] = "";
 			// dcmStr(lLength, &buffer[lPos], dx);
 			// printMessage("*%s*", dx);
 			dcmMultiFloat(lLength, (char *)&buffer[lPos], 3, &patientPosition[0]); // slice position
@@ -7838,7 +7911,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 				d.imageNum = dcmStrInt(lLength, &buffer[lPos]); // Philips renames each image again in 2001,9000, which can lead to duplicates
 			break;
 		case kInStackPositionNumber:
-			if ((d.manufacturer != kMANUFACTURER_CANON) && (d.manufacturer != kMANUFACTURER_HITACHI) && (d.manufacturer != kMANUFACTURER_UNKNOWN) && (d.manufacturer != kMANUFACTURER_PHILIPS) && (d.manufacturer != kMANUFACTURER_BRUKER))
+			if ((d.manufacturer != kMANUFACTURER_CANON) && (d.manufacturer != kMANUFACTURER_HITACHI) && !usesGenericGeometry(d.manufacturer) && (d.manufacturer != kMANUFACTURER_PHILIPS) && (d.manufacturer != kMANUFACTURER_BRUKER))
 				break;
 			inStackPositionNumber = dcmInt(4, &buffer[lPos], d.isLittleEndian);
 			// if (inStackPositionNumber == 1) numInStackPositionNumber1 ++;
@@ -7889,7 +7962,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		}
 		case kPhotometricInterpretation: {
-			char interp[kDICOMStr];
+			char interp[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], interp);
 			if (strcmp(interp, "PALETTE_COLOR") == 0)
 				isPaletteColor = true;
@@ -7918,8 +7991,14 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		// order is Row,Column e.g. YX
 		case kXYSpacing: {
-			float yx[3];
+			float yx[3] = {NAN, NAN, NAN};
 			dcmMultiFloat(lLength, (char *)&buffer[lPos], 2, yx);
+			if (isnan(yx[1]))
+				break; // empty value: treat as missing
+			if (isnan(yx[2])) {
+				yx[2] = yx[1]; // single value: isotropic guess, not calibration (RT Dose and tomo reject it)
+				isXYSpacingPartial = true;
+			}
 			if (isnan(XYSpacing[1])) {
 				XYSpacing[1] = yx[1];
 				XYSpacing[2] = yx[2];
@@ -7945,7 +8024,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			frameNumberInSeries = dcmStrInt(lLength, &buffer[lPos]);
 			break;
 		case kPATModeText: { // e.g. Siemens iPAT x2 listed as "p2"
-			char accelStr[kDICOMStr];
+			char accelStr[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], accelStr);
 			char *ptr;
 			dcmStrDigitsDotOnlyKey('p', accelStr); // e.g. if "p2s4" return "2", if "s4" return ""
@@ -7987,7 +8066,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kICE_dims: { // issue568: LO (0021,1106) [X_4_1_1_1_1_160_1_1_1_1_1_277]
 			if ((d.manufacturer != kMANUFACTURER_SIEMENS) || (d.echoNum > 1))
 				break;
-			char iceStr[kDICOMStr];
+			char iceStr[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], iceStr);
 			dcmStrDigitsOnly(iceStr);
 			char *end, *echoStr;
@@ -8013,7 +8092,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kICE_dimsLong: { // issue568: LO (0021,1106) [X_4_1_1_1_1_160_1_1_1_1_1_277]
 			if ((d.manufacturer != kMANUFACTURER_SIEMENS) || (numberOfFramesICEdims > 0))
 				break;
-			char iceStr[kDICOMStr];
+			char iceStr[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], iceStr);
 			int idx = 0;
 			char *pch = strtok(iceStr, "_");
@@ -8156,7 +8235,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kParallelInformationUIH: { // SENSE factor (0065,100d) SH [F:2S]
 			if (d.manufacturer != kMANUFACTURER_UIH)
 				break;
-			char accelStr[kDICOMStr];
+			char accelStr[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], accelStr);
 			// char *ptr;
 			dcmStrDigitsDotOnlyKey(':', accelStr); // e.g. if "p2s4" return "2", if "s4" return ""
@@ -8428,7 +8507,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			// fall through to kAcquisitionMatrixText
 		case kAcquisitionMatrixText: {
 			if (d.manufacturer == kMANUFACTURER_SIEMENS) {
-				char matStr[kDICOMStr];
+				char matStr[kDICOMStr] = "";
 				dcmStr(lLength, &buffer[lPos], matStr);
 				char *pPosition = strchr(matStr, 'I');
 				if (pPosition != NULL)
@@ -8463,7 +8542,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		}
 		case kImaPATModeText: { // e.g. Siemens iPAT x2 listed as "p2"
-			char accelStr[kDICOMStr];
+			char accelStr[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], accelStr);
 			char *ptr;
 			dcmStrDigitsOnlyKey('p', accelStr); // e.g. if "p2s4" return "2", if "s4" return ""
@@ -8494,6 +8573,21 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		case kLocationsInAcquisition:
 			d.locationsInAcquisition = dcmInt(lLength, &buffer[lPos], d.isLittleEndian);
+			break;
+		case kDoseGridScaling:
+			if (isRTDose && sqDepth == 0)
+				doseScale = dcmStrFloat(lLength, &buffer[lPos]);
+			break;
+		case kDoseUnits: // top-level (3004,0002) precedes DVH Sequence (3004,0050), whose implicit-VR items can read at depth 0
+			if (isRTDose && sqDepth == 0 && !isDVHSeen)
+				dcmStr(lLength, &buffer[lPos], d.unitsPT);
+			break;
+		case kDVHSequence:
+			isDVHSeen = true;
+			break;
+		case kGridFrameOffsetVector:
+			if (isRTDose && sqDepth == 0)
+				doseStep = doseGridStep(&buffer[lPos], lLength, numberOfFrames, d);
 			break;
 		case kUnitsPT: { // CS
 			dcmStr(lLength, &buffer[lPos], d.unitsPT);
@@ -8589,7 +8683,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			if (lLength < 2)
 				break;
 			// observed value "Head_Localizer"; case-insensitive because the casing of this Siemens XA private tag (0021,103F) is not documented and may vary across XA10/XA30/XA60 firmware revisions.
-			char autoAlignStr[kDICOMStr];
+			char autoAlignStr[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], autoAlignStr);
 			for (int i = 0; autoAlignStr[i] != '\0'; i++)
 				autoAlignStr[i] = toupper(autoAlignStr[i]);
@@ -8672,7 +8766,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			d.stackOffcentre[3] = dcmFloat(lLength, &buffer[lPos], d.isLittleEndian);
 			break;
 		case kSliceOrient: {
-			char orientStr[kDICOMStr];
+			char orientStr[kDICOMStr] = "";
 			orientStr[0] = 'X'; // avoid compiler warning: orientStr filled by dcmStr
 			dcmStr(lLength, &buffer[lPos], orientStr);
 			if (toupper(orientStr[0]) == 'S')
@@ -8801,7 +8895,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		//	frameAcquisitionDuration = dcmFloatDouble(lLength, &buffer[lPos], d.isLittleEndian); //issue369
 		//	break;
 		case kArterialSpinLabelingContrast: { // CS
-			char st[kDICOMStr];
+			char st[kDICOMStr] = "";
 			// aslFlags
 			dcmStr(lLength, &buffer[lPos], st);
 			if (strstr(st, "PSEUDOCONTINUOUS") != NULL)
@@ -8917,7 +9011,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kDeepLearningPhilips: { // CS
 			if (d.manufacturer != kMANUFACTURER_PHILIPS)
 				break;
-			char st[kDICOMStr];
+			char st[kDICOMStr] = "";
 			// see dcm_qa_cs_dl reports `none` or `CS_SENSE_AI`
 			dcmStr(lLength, &buffer[lPos], st);
 			if (strstr(st, "_AI") != NULL) {
@@ -9179,7 +9273,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			initTDCMdim(dcmDim, &nDcmDimInit, pmFrame);
 			if (dcmDim[pmFrame - 1].pmChannel > 0)
 				break;
-			char label[kDICOMStr];
+			char label[kDICOMStr] = "";
 			label[0] = 0;
 			dcmStr(lLength, &buffer[lPos], label);
 			label[16] = 0; // SH
@@ -9381,7 +9475,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kASLContrastTechniqueGE: { // CS
 			if (d.manufacturer != kMANUFACTURER_GE)
 				break;
-			char st[kDICOMStr];
+			char st[kDICOMStr] = "";
 			// aslFlags
 			dcmStr(lLength, &buffer[lPos], st);
 			if (strstr(st, "PSEUDOCONTINUOUS") != NULL)
@@ -9393,7 +9487,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kASLLabelingTechniqueGE: { // LO issue427GE
 			if (d.manufacturer != kMANUFACTURER_GE)
 				break;
-			char st[kDICOMStr];
+			char st[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], st);
 			if (strstr(st, "3D continuous") != NULL)
 				d.aslFlags = (d.aslFlags | kASL_FLAG_GE_3DCASL);
@@ -9463,7 +9557,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			}
 			break;
 		case kStudyComments: {
-			// char commentStr[kDICOMStr];
+			// char commentStr[kDICOMStr] = "";
 			// dcmStr(lLength, &buffer[lPos], commentStr);
 			// printf(">> %s\n", commentStr);
 			break;
@@ -9846,6 +9940,20 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	// Retain a total only when it describes whole volumes beyond the explicit GE spatial count.
 	if ((d.manufacturer == kMANUFACTURER_GE) && (locationsInAcquisitionGE > 0) && (imagesInAcquisition > locationsInAcquisitionGE) && ((imagesInAcquisition % locationsInAcquisitionGE) == 0))
 		d.imagesInAcquisitionGE = imagesInAcquisition;
+	if (isBreastTomo && (!(XYSpacing[1] > 0) || !(XYSpacing[2] > 0) || isXYSpacingPartial)) {
+		d.isUncalibratedTomo = true;
+		printWarning("Breast tomosynthesis lacks PixelSpacing (0028,0030): distances and scanner coordinates are uncalibrated\n");
+	}
+	if (isRTDose) {
+		d.modality = kMODALITY_RTDOSE;
+		d.intenScale = doseScale;
+		d.intenIntercept = 0.0f;
+		if (isfinite(doseStep) && isOrient) {
+			d.zSpacing = fabsf(doseStep);
+			for (int i = 0; i < 3; i++)
+				d.patientPositionLast[i + 1] = d.patientPosition[i + 1] + sliceV.v[i] * doseStep * (numberOfFrames - 1);
+		}
+	}
 	if (d.zSpacing > 0.0)
 		d.xyzMM[3] = d.zSpacing; // use zSpacing if provided: depending on vendor, kZThick may or may not include a slice gap
 	// Single-volume Enhanced-DICOM slice-spacing fallback. When (0018,0088)
@@ -10580,6 +10688,16 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	}
 	if (d.offsetTableItems >= kMaxSlice2D) {
 		printWarning("DICOM image fragments %d exceed capacity %d\n", d.offsetTableItems, kMaxSlice2D);
+		d.isValid = false;
+	}
+	if (isRTDose && d.imageStart > 0 && (!(doseScale > 0.0f) || !isfinite(doseScale) ||
+		(strcmp(d.unitsPT, "GY") != 0 && strcmp(d.unitsPT, "RELATIVE") != 0))) {
+		printError("RT Dose requires a positive DoseGridScaling and supported DoseUnits (GY or RELATIVE)\n");
+		d.isValid = false;
+	}
+	if (isRTDose && d.imageStart > 0 && (!isOrient || !isOrthonormalIOP(d.orient) || isXYSpacingPartial || !isfinite(d.patientPosition[1]) || !isfinite(d.patientPosition[2]) || !isfinite(d.patientPosition[3]) || !(XYSpacing[1] > 0) || !(XYSpacing[2] > 0) ||
+		(numberOfFrames > 1 && !isfinite(doseStep)))) {
+		printError("RT Dose geometry is missing or GridFrameOffsetVector does not describe uniformly spaced planes\n");
 		d.isValid = false;
 	}
 	if (iskXYSpacingVaries) {
