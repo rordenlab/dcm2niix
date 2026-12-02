@@ -765,7 +765,7 @@ typedef struct {
 	vec3 freeDiffusionVec[freeDiffusionMaxN];
 } TCsaAscii;
 
-void siemensCsaAscii(const char *filename, TCsaAscii *csaAscii, int csaOffset, int csaLength, float *shimSetting, char *coilID, char *consistencyInfo, char *coilElements, char *pulseSequenceDetails, char *fmriExternalInfo, char *protocolName, char *wipMemBlock) {
+void siemensCsaAscii(const char *filename, TCsaAscii *csaAscii, int csaOffset, int csaLength, float *shimSetting, char *coilID, char *consistencyInfo, char *coilElements, char *pulseSequenceDetails, char *fmriExternalInfo, char *protocolName, char *wipMemBlock, bool *combinedSpoiling = NULL) {
 	// reads ASCII portion of CSASeriesHeaderInfo and returns lEchoTrainDuration or lEchoSpacing value
 	//  returns 0 if no value found
 	csaAscii->sPostLabelingDelay = 0.0;
@@ -785,6 +785,8 @@ void siemensCsaAscii(const char *filename, TCsaAscii *csaAscii, int csaOffset, i
 	csaAscii->echoSpacing = 0;
 	csaAscii->lInvContrasts = 0;
 	csaAscii->turboFactor = 0;
+	if (combinedSpoiling)
+		*combinedSpoiling = false;
 	csaAscii->lContrasts = 0;
 	csaAscii->lConc = 0; // sSliceArray.lConc (concatenations); DZNE 3D-EPI encodes "multi-echo shots" here (issue 1024)
 	csaAscii->difBipolar = 0; // 0=not assigned,1=bipolar,2=monopolar
@@ -872,6 +874,9 @@ void siemensCsaAscii(const char *filename, TCsaAscii *csaAscii, int csaOffset, i
 		csaAscii->lInvContrasts = readKey(keyStrNumInv, keyPos, csaLengthTrim);
 		char keyStrTurbo[] = "sFastImaging.lTurboFactor";
 		csaAscii->turboFactor = readKey(keyStrTurbo, keyPos, csaLengthTrim);
+		if (combinedSpoiling)
+			*combinedSpoiling = (readKey("sFastImaging.ucIncrGradientSpoiling", keyPos, csaLengthTrim) == 1) &&
+								(readKey("sFastImaging.ulEnableRFSpoiling", keyPos, csaLengthTrim) == 1);
 		char keyStrNumEcho[] = "lContrasts";
 		csaAscii->lContrasts = readKey(keyStrNumEcho, keyPos, csaLengthTrim);
 		// issue 1024: number of concatenations. On the DZNE 3D-EPI (vx_ep3d) this
@@ -2725,7 +2730,7 @@ tse3d: T2*/
 		 (strstr(d.sequenceVariant, "\\SP") != NULL)))
 		isSpoiled = true;
 	if (isSpoiled)
-		json_Bool(fp, "\t\"SpoilingState\": %s,\n", true); // Siemens reports SpoilingState but not SpoilingType
+		json_Bool(fp, "\t\"SpoilingState\": %s,\n", true);
 	if (d.spoiling == kSPOILING_RF)
 		fprintf(fp, "\t\"SpoilingType\": \"RF\",\n");
 	if (d.spoiling == kSPOILING_GRADIENT)
@@ -2785,8 +2790,14 @@ tse3d: T2*/
 		float pf = 1.0f; // partial fourier
 		float shimSetting[8];
 		char protocolName[kDICOMStrLarge], fmriExternalInfo[kDICOMStrLarge], coilID[kDICOMStrLarge], consistencyInfo[kDICOMStrLarge], coilElements[kDICOMStrLarge], pulseSequenceDetails[kDICOMStrLarge], wipMemBlock[kDICOMStrExtraLarge];
+		// E11's gradient flag enables increased spoiling. A lone RF flag leaves the type unknown.
+		bool checkSpoiling = (d.spoiling == kSPOILING_UNKNOWN) && isSpoiled &&
+							 (strcmp(d.softwareVersions, "syngo MR E11") == 0) && (strstr(d.scanningSequence, "GR") != NULL);
+		bool combinedSpoiling = false;
 		TCsaAscii csaAscii;
-		siemensCsaAscii(filename, &csaAscii, d.CSA.SeriesHeader_offset, d.CSA.SeriesHeader_length, shimSetting, coilID, consistencyInfo, coilElements, pulseSequenceDetails, fmriExternalInfo, protocolName, wipMemBlock);
+		siemensCsaAscii(filename, &csaAscii, d.CSA.SeriesHeader_offset, d.CSA.SeriesHeader_length, shimSetting, coilID, consistencyInfo, coilElements, pulseSequenceDetails, fmriExternalInfo, protocolName, wipMemBlock, checkSpoiling ? &combinedSpoiling : NULL);
+		if (combinedSpoiling)
+			fprintf(fp, "\t\"SpoilingType\": \"COMBINED\",\n");
 		if ((d.phaseEncodingLines < 1) && (csaAscii.phaseEncodingLines > 0))
 			d.phaseEncodingLines = csaAscii.phaseEncodingLines;
 		// issue 1024: Siemens 3D-EPI multi-echo shots = CSA sSliceArray.lConc concatenations.

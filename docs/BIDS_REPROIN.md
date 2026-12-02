@@ -36,6 +36,7 @@ Multi-delay pCASL (Siemens XA `tgse_pcasl_loft`, LOFT/Danny Wang) → BIDS ASL. 
 
 ## Behaviour Changes (development)
 
+- Siemens E11 spoiled gradient echo (`SP`, `GR`) emits `SpoilingType: "COMBINED"` when (0018,9016) is missing and both Phoenix flags `sFastImaging.ulEnableRFSpoiling` and `sFastImaging.ucIncrGradientSpoiling` are 1. The latter enables increased gradient spoiling, so a lone RF flag leaves the type unknown.
 - CT with unequal slice spacing (one classic 3D stack): the sidecar adds `SlicePositions`, each NIfTI slice's distance (mm, along the bed) from slice 0 in NIfTI slice order; absent when spacing is equal. The raw image's slice step is the minimax step (see docs/PARSER_GOTCHAS.md).
 - Gantry-tilt CT: the raw (non-`_Tilt`) sform places every slice at its ImagePositionPatient, and `pixdim[3]` is the voxel thickness (pixdim x*y*z = voxel volume; an Enhanced CT without SpacingBetweenSlices previously stored the bed step).
 - `--interpolated n` skips the resampled `_Tilt` and `_Eq` outputs.

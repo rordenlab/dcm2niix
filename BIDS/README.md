@@ -176,7 +176,7 @@ Fields specific to MRI scans.
 | SliceTiming                        | s    |                                                                                         | B          |
 | SpacingBetweenSlices               | mm   | [nb](http://dclunie.blogspot.com/2013/10/how-thick-am-i-sad-story-of-lonely-slice.html) | D          |
 | SpoilingState                      |      | 0018,9016 or 0018,0021                                                                  | B          |
-| SpoilingType                       |      | 0018,9016                                                                               | B          |
+| SpoilingType                       |      | 0018,9016 or Siemens E11 Phoenix flags for combined spoiling                            | B          |
 | TotalReadoutTime                   | s    | [FSL definition](https://www.jiscmail.ac.uk/cgi-bin/webadmin?A2=fsl;d2c47aa4.1606)      | B          |
 | Units                              |      | `Hz`,`rad` (field maps)                                                                 | B          |
 

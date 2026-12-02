@@ -7406,7 +7406,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 				break;
 			char sTxt[kDICOMStr];
 			dcmStr(lLength, &buffer[lPos], sTxt);
-			if ((strstr(sTxt, "RF") != NULL) && (strstr(sTxt, "RF") != NULL))
+			if ((strstr(sTxt, "RF") != NULL) && (strstr(sTxt, "GRADIENT") != NULL))
 				d.spoiling = kSPOILING_RF_AND_GRADIENT;
 			else if (strstr(sTxt, "RF") != NULL)
 				d.spoiling = kSPOILING_RF;
