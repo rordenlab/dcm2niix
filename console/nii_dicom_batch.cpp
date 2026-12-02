@@ -1,12 +1,15 @@
 // #define myNoSave //do not save images to disk
 #ifdef _MSC_VER
 #include <direct.h>
+#include <process.h> // _getpid
+#define getpid _getpid
 #define getcwd _getcwd
 #define chdir _chrdir
 #include "io.h"
 // #include <math.h>
 #define MiniZ
 #else
+#include <fcntl.h> // open, O_EXCL
 #include <unistd.h>
 #ifdef myDisableMiniZ
 #undef MiniZ
@@ -14352,8 +14355,9 @@ static int cmpDouble(const void *a, const void *b) {
 	return (x > y) - (x < y);
 }
 
-// DICOM SEG (BINARY) -> one 3D label NIfTI (voxel = segment number) on a regular grid spanning the frames' positions,
-// plus the BIDS sidecar with a "Segments" table. Overlapping segments are reported and rejected (no 4D output yet).
+// DICOM SEG (BINARY or LABELMAP) -> one 3D label NIfTI (voxel = segment number) on a regular grid spanning the frames' positions,
+// plus the BIDS sidecar with a "Segments" table. Overlapping BINARY segments are reported and rejected (no 4D output yet).
+// A LABELMAP frame already holds segment numbers (8 or 16 bit), one frame per position.
 static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata dcmList[], struct TSearchList *nameList, struct TDCMopts opts, struct TDTI4D *dti4D) {
 	struct TDICOMdata *d = &dcmList[dcmSort[0].indx];
 	char *fname = nameList->str[dcmSort[0].indx];
@@ -14383,12 +14387,13 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 	double mmMin = INFINITY, mmMax = -INFINITY, dz = d->xyzMM[3]; // declared spacing
 	double n[3] = {d->orient[2] * d->orient[6] - d->orient[3] * d->orient[5], d->orient[3] * d->orient[4] - d->orient[1] * d->orient[6], d->orient[1] * d->orient[5] - d->orient[2] * d->orient[4]};
 	double nLen = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-	if (strcmp(seg->type, "BINARY") != 0) {
-		printError("DICOM SEG SegmentationType '%s' not supported (only BINARY): %s\n", seg->type, fname);
+	bool isLabelMap = strcmp(seg->type, "LABELMAP") == 0;
+	if ((!isLabelMap) && (strcmp(seg->type, "BINARY") != 0)) {
+		printError("DICOM SEG SegmentationType '%s' not supported (only BINARY and LABELMAP): %s\n", seg->type, fname);
 		goto segExit;
 	}
-	if ((d->bitsAllocated != 1) || (d->compressionScheme != kCompressNone)) {
-		printError("DICOM SEG must be uncompressed 1-bit (bits %d): %s\n", d->bitsAllocated, fname);
+	if ((d->bitsAllocated != (isLabelMap ? d->bitsAllocated : 1)) || (isLabelMap && (d->bitsAllocated != 8) && (d->bitsAllocated != 16)) || (d->compressionScheme != kCompressNone) || (d->samplesPerPixel != 1)) {
+		printError("DICOM SEG must be uncompressed 1-bit BINARY or 8/16-bit LABELMAP (bits %d): %s\n", d->bitsAllocated, fname);
 		goto segExit;
 	}
 	if (!d->isValid) { // e.g. per-frame orientation varies (issue 894); -s y does not filter these
@@ -14409,7 +14414,7 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 		if (isnan(seg->framePos[f][0]))
 			for (int k = 0; k < 3; k++)
 				seg->framePos[f][k] = seg->sharedPos[k];
-		if ((seg->frameSeg[f] == 0) || isnan(seg->framePos[f][0])) {
+		if (((seg->frameSeg[f] == 0) && !isLabelMap) || isnan(seg->framePos[f][0])) {
 			printError("DICOM SEG frame %d lacks ReferencedSegmentNumber or ImagePositionPatient: %s\n", f + 1, fname);
 			goto segExit;
 		}
@@ -14425,6 +14430,10 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 		if (seg->frameSeg[f] > maxSeg)
 			maxSeg = seg->frameSeg[f];
 	}
+	if (isLabelMap)
+		for (int i = 0; i < seg->nItem; i++)
+			if (seg->item[i].num > maxSeg)
+				maxSeg = seg->item[i].num;
 	if (!segFitsGrid(mm, nFrame, mmMin, dz)) { // declared spacing inconsistent: smallest gap between distinct positions
 		double *sorted = (double *)malloc(nFrame * sizeof(double));
 		memcpy(sorted, mm, nFrame * sizeof(double));
@@ -14456,7 +14465,7 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 		}
 	}
 	{
-		size_t nBytes = ((size_t)nFrame * nxy + 7) >> 3;
+		size_t nBytes = isLabelMap ? (size_t)nFrame * nxy * (d->bitsAllocated / 8) : ((size_t)nFrame * nxy + 7) >> 3;
 		bits = (unsigned char *)malloc(nBytes);
 		FILE *fp = fopen(fname, "rb");
 		size_t nRead = 0;
@@ -14470,7 +14479,43 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 			goto segExit;
 		}
 	}
-	{
+	if (isLabelMap) { // frames are label planes: place each on its slice
+		size_t nVox = nxy * nSlice, frameBytes = nxy * (d->bitsAllocated / 8);
+		img = (unsigned char *)calloc(nVox, d->bitsAllocated / 8);
+		cnt = (unsigned char *)calloc(nSlice, 1);
+		for (int f = 0; f < nFrame; f++) {
+			if (cnt[frameSlice[f]]++) {
+				printError("DICOM SEG LABELMAP has two frames at slice %d: %s\n", frameSlice[f] + 1, fname);
+				goto segExit;
+			}
+			memcpy(img + frameSlice[f] * frameBytes, bits + f * frameBytes, frameBytes);
+		}
+		if (nSlice > nFrame) { // planes without a frame take PixelPaddingValue; without one, 0 must not be a segment
+			if (isnan(d->pixelPaddingValue))
+				for (int i = 0; i < seg->nItem; i++)
+					if (seg->item[i].num == 0) {
+						printError("DICOM SEG LABELMAP has missing planes, a segment numbered 0 and no PixelPaddingValue: %s\n", fname);
+						goto segExit;
+					}
+			int pad = isnan(d->pixelPaddingValue) ? 0 : (int)d->pixelPaddingValue;
+			for (int z = 0; z < nSlice; z++)
+				if (!cnt[z]) {
+					if (d->bitsAllocated == 8)
+						memset(img + z * frameBytes, pad & 255, frameBytes);
+					else
+						for (size_t v = 0; v < nxy; v++)
+							((uint16_t *)(img + z * frameBytes))[v] = (uint16_t)pad;
+				}
+		}
+		printMessage("SEG LABELMAP %d segments (max number %d), %d frames -> %dx%dx%d grid\n", seg->nItem, maxSeg, nFrame, d->xyzDim[1], d->xyzDim[2], nSlice);
+		d->xyzDim[3] = nSlice;
+		d->xyzDim[4] = 1;
+		d->xyzMM[3] = dz;
+		d->bitsStored = d->bitsAllocated;
+		d->isSigned = false;
+		d->intenScale = 1.0;
+		d->intenIntercept = 0.0;
+	} else {
 		size_t nVox = nxy * nSlice;
 		int bpp = (maxSeg > 255) ? 2 : 1;
 		img = (unsigned char *)calloc(nVox, bpp);
@@ -14505,6 +14550,8 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 		d->isSigned = false;
 		d->intenScale = 1.0;
 		d->intenIntercept = 0.0;
+	}
+	{
 		for (int k = 0; k < 3; k++) {
 			d->patientPosition[k + 1] = seg->framePos[iMin][k];
 			d->patientPositionLast[k + 1] = seg->framePos[iMax][k];
@@ -14890,6 +14937,10 @@ bool isSameSet(struct TDICOMdata d1, struct TDICOMdata d2, struct TDCMopts *opts
 		return false; // do not stack RF-off (noise) volumes with imaging volumes
 	if ((d1.modality == kMODALITY_RTDOSE) && (strcmp(d1.instanceUID, d2.instanceUID) != 0))
 		return false; // each RT Dose object is a complete grid with its own geometry and units
+	if (((d1.modality == kMODALITY_SEG) || (d2.modality == kMODALITY_SEG)) && (strcmp(d1.instanceUID, d2.instanceUID) != 0))
+		return false; // each SEG object is converted whole (saveDcm2NiiSEG reads one instance)
+	if ((d1.isRadiograph || d2.isRadiograph) && (strcmp(d1.instanceUID, d2.instanceUID) != 0))
+		return false; // radiographs (e.g. mammography CC and MLO views) are separate views, not slices
 	if (d1.isUncalibratedTomo != d2.isUncalibratedTomo)
 		return false; // calibration is read from the first file only
 	bool isForceStackSeries = false;
@@ -15095,6 +15146,131 @@ void freeNameList(struct TSearchList nameList) {
 	free(nameList.str);
 }
 
+#ifndef myDisableZLib
+// Deflated Explicit VR Little Endian (1.2.840.10008.1.2.1.99) compresses the whole data set after the file meta
+// group, so pixel offsets refer to the inflated stream. Write an inflated copy whose meta group names Explicit VR
+// Little Endian; the caller reads that copy in place of fname and removes it when done.
+static bool inflateDICOM(const char *fname, char *tmpName, size_t tmpLen) {
+	FILE *fp = fopen(fname, "rb");
+	if (!fp)
+		return false;
+	fseek(fp, 0, SEEK_END);
+	long fileLen = ftell(fp);
+	fseek(fp, 0, SEEK_SET);
+	unsigned char *buf = (fileLen > 144) ? (unsigned char *)malloc(fileLen) : NULL;
+	bool ok = buf && (fread(buf, 1, fileLen, fp) == (size_t)fileLen) && (memcmp(buf + 128, "DICM", 4) == 0);
+	fclose(fp);
+	size_t len = (size_t)fileLen, pos = 132, tsPos = 0, tsLen = 0, metaEnd = len;
+	// (0002,0000) group length bounds the meta group: the deflate stream itself may begin with bytes 02 00
+	if (ok && (len >= 144) && (memcmp(buf + 132, "\x02\x00\x00\x00UL\x04\x00", 8) == 0))
+		metaEnd = 144 + ((size_t)buf[140] | ((size_t)buf[141] << 8) | ((size_t)buf[142] << 16) | ((size_t)buf[143] << 24));
+	while (ok && (pos < metaEnd) && (pos + 8 <= len) && (buf[pos] == 0x02) && (buf[pos + 1] == 0x00)) { // meta group is always explicit VR little endian
+		char vr[3] = {(char)buf[pos + 4], (char)buf[pos + 5], 0};
+		bool isLongVR = strstr("OB OD OF OL OV OW SQ SV UC UN UR UT UV", vr) != NULL;
+		size_t hdr = isLongVR ? 12 : 8;
+		if (pos + hdr > len)
+			ok = false;
+		else {
+			size_t vlen = isLongVR ? ((size_t)buf[pos + 8] | ((size_t)buf[pos + 9] << 8) | ((size_t)buf[pos + 10] << 16) | ((size_t)buf[pos + 11] << 24)) : ((size_t)buf[pos + 6] | ((size_t)buf[pos + 7] << 8));
+			if (vlen > len - pos - hdr) {
+				ok = false;
+				break;
+			}
+			if ((buf[pos + 2] == 0x10) && (buf[pos + 3] == 0x00)) { // (0002,0010) TransferSyntaxUID
+				tsPos = pos + hdr;
+				tsLen = vlen;
+			}
+			pos += hdr + vlen;
+		}
+	}
+	const char kExplicitLE[] = "1.2.840.10008.1.2.1";
+	ok = ok && (pos < len) && ((metaEnd == len) || (pos == metaEnd)) && (tsLen >= strlen(kExplicitLE)) && (tsPos + tsLen <= pos);
+	FILE *out = NULL;
+	if (ok) {
+		const char *dir = getenv("TMPDIR");
+		if (!dir)
+			dir = getenv("TEMP");
+		if (!dir)
+			dir = getenv("TMP");
+		if (!dir)
+			dir = "/tmp";
+		static int nTemp = 0;
+		for (int attempt = 0; (attempt < 100) && !out; attempt++) { // exclusive create: never follow a planted file or link
+			snprintf(tmpName, tmpLen, "%s%cdcm2niix_inflate_%ld_%d.dcm", dir, kPathSeparator, (long)getpid(), nTemp++);
+#ifdef _MSC_VER
+			out = fopen(tmpName, "wbx"); // TEMP is per-user on Windows
+#else
+			int fd = open(tmpName, O_WRONLY | O_CREAT | O_EXCL, 0600); // owner-only: the copy holds the full source data set
+			out = (fd < 0) ? NULL : fdopen(fd, "wb");
+			if ((fd >= 0) && !out)
+				close(fd);
+#endif
+		}
+		memset(buf + tsPos, 0, tsLen); // same length as the deflate UID: pad with NUL
+		memcpy(buf + tsPos, kExplicitLE, strlen(kExplicitLE));
+		ok = out && (fwrite(buf, 1, pos, out) == pos);
+	}
+	if (ok) {
+		z_stream s;
+		memset(&s, 0, sizeof(z_stream));
+		ok = inflateInit2(&s, -15) == Z_OK; // raw deflate, no zlib header
+		s.next_in = buf + pos;
+		s.avail_in = (unsigned int)(len - pos);
+		unsigned char chunk[65536];
+		size_t total = pos;
+		int ret = Z_OK;
+		while (ok && (ret != Z_STREAM_END)) {
+			s.next_out = chunk;
+			s.avail_out = sizeof(chunk);
+			ret = inflate(&s, Z_NO_FLUSH);
+			size_t n = sizeof(chunk) - s.avail_out;
+			total += n;
+			ok = ((ret == Z_OK) || (ret == Z_STREAM_END)) && (total < INT_MAX) && (fwrite(chunk, 1, n, out) == n); // offsets are int
+			if (ok && (ret == Z_OK) && (n == 0) && (s.avail_in == 0))
+				ok = false; // truncated stream
+		}
+		inflateEnd(&s);
+	}
+	if (out && (fclose(out) != 0))
+		ok = false;
+	if (!ok && out)
+		remove(tmpName);
+	free(buf);
+	if (!ok)
+		printError("Unable to inflate deflated transfer syntax: %s\n", fname);
+	return ok;
+}
+#endif
+
+// A deflated file is replaced by an inflated temporary copy (name swapped, header re-read). Returns true if a copy was made.
+static bool readDeflatedDICOM(struct TSearchList *nameList, int i, struct TDICOMdata *d, struct TDCMprefs *prefs, struct TDTI4D *dti4D) {
+#ifdef myDisableZLib
+	return false;
+#else
+	char tmpName[2048];
+	if ((!d->isDeflated) || (!inflateDICOM(nameList->str[i], tmpName, sizeof(tmpName))))
+		return false;
+	free(nameList->str[i]);
+	nameList->str[i] = (char *)malloc(strlen(tmpName) + 1);
+	strcpy(nameList->str[i], tmpName);
+	char baseName[kDICOMStr];
+	strcpy(baseName, d->imageBaseName); // '-f %b' names outputs after the original file, not the copy
+	free_TDICOMdata_deID_CS(d);
+	*d = readDICOMx(nameList->str[i], prefs, dti4D);
+	strcpy(d->imageBaseName, baseName);
+	return true;
+#endif
+}
+
+static void removeInflated(struct TSearchList *nameList, bool *isInflated, size_t n) {
+	if (!isInflated)
+		return;
+	for (size_t i = 0; i < n; i++)
+		if (isInflated[i])
+			remove(nameList->str[i]);
+	free(isInflated);
+}
+
 int singleDICOM(struct TDCMopts *opts, char *fname) {
 	if (isDICOMfile(fname) == 0) {
 		printError("Not a DICOM image : %s\n", fname);
@@ -15114,11 +15290,18 @@ int singleDICOM(struct TDCMopts *opts, char *fname) {
 	TDCMsort *dcmSort = (TDCMsort *)malloc(sizeof(TDCMsort));
 	dcmList[0].converted2NII = 1;
 	dcmList[0] = readDICOMx(nameList.str[0], &prefs, dti4D); // ignore compile warning - memory only freed on first of 2 passes
+	bool isInflated = readDeflatedDICOM(&nameList, 0, &dcmList[0], &prefs, dti4D);
+	int ret = EXIT_FAILURE;
+	if (dcmList[0].isDeflated) // inflate failed: never save the undecoded data set
+		goto singleExit;
 	// dcmList[0] = readDICOMv(nameList.str[0], opts->isVerbose, opts->compressFlag, dti4D); //ignore compile warning - memory only freed on first of 2 passes
 	if (opts->isIgnoreSeriesInstanceUID)
 		dcmList[0].seriesUidCrc = dcmList[0].seriesNum;
 	fillTDCMsort(dcmSort[0], 0, dcmList[0]);
-	int ret = saveDcm2Nii(1, dcmSort, dcmList, &nameList, *opts, dti4D);
+	ret = saveDcm2Nii(1, dcmSort, dcmList, &nameList, *opts, dti4D);
+singleExit:
+	if (isInflated)
+		remove(nameList.str[0]);
 	freeNameList(nameList);
 	free(dti4D);
 	free(dcmSort);
@@ -15453,6 +15636,18 @@ int searchDirRenameDICOM(char *path, int maxDepth, int depth, struct TDCMopts *o
 		else if (isDICOMfile(filename) > 0) {
 			// printMessage("dcm %s \n", filename);
 			struct TDICOMdata dcm = readDICOM(filename); // ignore compile warning - memory only freed on first of 2 passes
+#ifndef myDisableZLib
+			char tmpName[2048];
+			if (dcm.isDeflated && inflateDICOM(filename, tmpName, sizeof(tmpName))) { // header from an inflated copy; the original is copied
+				char baseName[kDICOMStr];
+				strcpy(baseName, dcm.imageBaseName);
+				free_TDICOMdata_deID_CS(&dcm);
+				dcm = readDICOM(tmpName);
+				strcpy(dcm.imageBaseName, baseName);
+				remove(tmpName);
+			} else if (dcm.isDeflated)
+				opts->numRenameConflict++; // inflate failed: not renamed, report partial failure
+#endif
 			//~ if ((dcm.isValid) &&((dcm.totalSlicesIn4DOrder != NULL) ||(dcm.patientPositionNumPhilips > 1) || (dcm.CSA.numDti > 1))) { //4D dataset: dti4D arrays require huge amounts of RAM - write this immediately
 			if (dcm.imageNum > 0) { // use imageNum instead of isValid to convert non-images (kWaveformSq will have instance number but is not a valid image)
 				if ((opts->isIgnoreDerivedAnd2D) && ((dcm.isLocalizer) || (strcmp(dcm.sequenceName, "_tfl2d1") == 0) || (strcmp(dcm.sequenceName, "_fl3d1_ns") == 0) || (strcmp(dcm.sequenceName, "_fl2d1") == 0))) {
@@ -15633,6 +15828,7 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 	bool convertError = false;
 	bool isAnyJP2K = false;
 	bool isDcmExt = isExt(opts->filename, ".dcm"); // "%r.dcm" with multi-echo should generate "1.dcm", "1e2.dcm"
+	bool *isInflated = NULL;					   // temporary inflated copies of deflated files, removed before returning
 	if (isDcmExt)
 		opts->filename[strlen(opts->filename) - 4] = 0; // "%s_%r.dcm" -> "%s_%r"
 														// consider OpenMP
@@ -15649,6 +15845,15 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 			continue;
 		}
 		dcmList[i] = readDICOMx(nameList.str[i], &prefs, dti4D); // ignore compile warning - memory only freed on first of 2 passes
+		if ((!opts->isRenameNotConvert) && readDeflatedDICOM(&nameList, i, &dcmList[i], &prefs, dti4D)) { // rename mode copies the original
+			if (!isInflated)
+				isInflated = (bool *)calloc(nDcm, sizeof(bool));
+			if (isInflated)
+				isInflated[i] = true;
+			else
+				remove(nameList.str[i]); // cannot track it: drop the copy now
+		} else if (dcmList[i].isDeflated && !opts->isRenameNotConvert)
+			convertError = true; // inflate failed: report partial conversion
 		if (dcmList[i].compressionScheme == kCompressJP2K)
 			isAnyJP2K = true;
 		// dcmList[i] = readDICOMv(nameList.str[i], opts->isVerbose, opts->compressFlag, dti4D); //ignore compile warning - memory only freed on first of 2 passes
@@ -15683,6 +15888,7 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 	if ((opts->isRenameNotConvert) || (opts->onlySearchDirForDICOM != 0)) {
 		for (int i = 0; i < (int)nameList.numItems; i++)
 			free_TDICOMdata_deID_CS(&dcmList[i]);
+		removeInflated(&nameList, isInflated, nDcm);
 		free(dcmList);
 		free(dti4D);
 		return EXIT_SUCCESS;
@@ -15903,6 +16109,7 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 		free_TDICOMdata_deID_CS(&dcmList[i]);
 	free(dcmList);
 	free(dti4D);
+	removeInflated(&nameList, isInflated, nDcm);
 	freeNameList(nameList);
 	if (convertError) {
 		if (nConvertTotal == 0)

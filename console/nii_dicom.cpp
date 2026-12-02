@@ -1231,6 +1231,9 @@ struct TDICOMdata clear_dicom_data() {
 	d.xaPhysioBytes = 0;
 	d.isMicroscopy = false;
 	d.isUncalibratedTomo = false;
+	d.isProjection = false;
+	d.isRadiograph = false;
+	d.isDeflated = false;
 	d.isPartialFourier = false;
 	d.isIR = false;
 	d.isEPI = false;
@@ -4974,8 +4977,25 @@ unsigned char *nii_iccLut(const unsigned char *profile, size_t len, int n) {
 }
 #endif // myEnableLCMS
 
+// Signed data narrower than 16 bits must be sign-extended from BitsStored (Hitachi/FUJIFILM SCENARIA View CT
+// stores 13-bit values with the upper bits clear). A sample that already sets an upper bit is kept: it is either
+// sign-extended (Hitachi ECLOS) or out of range. 12-bit stays with nii_mask12bit (issues 251/688).
+static void nii_signExtend(unsigned char *img, struct nifti_1_header *hdr, struct TDICOMdata dcm) {
+	if ((hdr->datatype != DT_INT16) || (!dcm.isSigned) || (dcm.bitsAllocated != 16) || (dcm.bitsStored < 9) || (dcm.bitsStored > 15) || (dcm.bitsStored == 12))
+		return;
+	size_t nVox = nii_ImgBytes(*hdr) / 2;
+	uint16_t *u16 = (uint16_t *)img;
+	const uint16_t upper = (uint16_t)(0xFFFF << dcm.bitsStored);
+	const uint16_t sign = (uint16_t)(1 << (dcm.bitsStored - 1));
+	for (size_t i = 0; i < nVox; i++)
+		if ((u16[i] & (upper | sign)) == sign)
+			u16[i] |= upper;
+}
+
 // Whole-image steps; run once after per-frame decode (per frame, reorder is a no-op and scaling changes frame size).
 static unsigned char *nii_loadImgXLFinish(unsigned char *img, struct nifti_1_header *hdr, struct TDICOMdata dcm, bool iVaries, struct TDTI4D *dti4D) {
+	// sign-extend before per-slice scaling converts to float
+	nii_signExtend(img, hdr, dcm);
 	if ((dti4D == NULL) && (!dcm.isFloat) && (iVaries)) // must do after
 		img = nii_iVaries(img, hdr, NULL);
 	int nAcq = dcm.locationsInAcquisition;
@@ -5549,6 +5569,20 @@ int compareTDCMdimRev(void const *item1, void const *item2) {
 } // compareTDCMdimRev()
 
 // RT Dose admission: row and column must be unit length and orthogonal, or the affine shears.
+// Projection SOP classes: 2 = radiograph (CR, DX, MG, IO, Breast Projection): each instance is a separate view,
+// never a slice; 1 = fluoroscopy (XA, RF and enhanced variants): single-frame instances still stack as before; 0 = neither.
+static int projectionSOP(const char *uid) {
+	static const char *const kRadiograph[] = {"1.2.840.10008.5.1.4.1.1.1", "1.2.840.10008.5.1.4.1.1.1.1", "1.2.840.10008.5.1.4.1.1.1.1.1", "1.2.840.10008.5.1.4.1.1.1.2", "1.2.840.10008.5.1.4.1.1.1.2.1", "1.2.840.10008.5.1.4.1.1.1.3", "1.2.840.10008.5.1.4.1.1.1.3.1", "1.2.840.10008.5.1.4.1.1.13.1.4", "1.2.840.10008.5.1.4.1.1.13.1.5"};
+	static const char *const kFluoro[] = {"1.2.840.10008.5.1.4.1.1.12.1", "1.2.840.10008.5.1.4.1.1.12.1.1", "1.2.840.10008.5.1.4.1.1.12.2", "1.2.840.10008.5.1.4.1.1.12.2.1"};
+	for (size_t i = 0; i < sizeof(kRadiograph) / sizeof(kRadiograph[0]); i++)
+		if (strcmp(uid, kRadiograph[i]) == 0)
+			return 2;
+	for (size_t i = 0; i < sizeof(kFluoro) / sizeof(kFluoro[0]); i++)
+		if (strcmp(uid, kFluoro[i]) == 0)
+			return 1;
+	return 0;
+}
+
 static bool isOrthonormalIOP(const float *o) {
 	vec3 row = setVec3(o[1], o[2], o[3]), col = setVec3(o[4], o[5], o[6]);
 	return fabs(dotProduct(row, row) - 1.0f) < 0.01f && fabs(dotProduct(col, col) - 1.0f) < 0.01f && fabs(dotProduct(row, col)) < 0.01f;
@@ -5923,6 +5957,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 #define kDim2 0x0028 + (0x0010 << 16)
 #define kDim1 0x0028 + (0x0011 << 16)
 #define kXYSpacing 0x0028 + (0x0030 << 16) // DS 'PixelSpacing'
+#define kImagerPixelSpacing 0x0018 + (0x1164 << 16) // DS
 #define kBitsAllocated 0x0028 + (0x0100 << 16)
 #define kBitsStored 0x0028 + (0x0101 << 16)				// US 'BitsStored'
 #define kHighBit 0x0028 + (0x0102 << 16)				// US 'HighBit'
@@ -6228,6 +6263,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	// end issue 372
 	// float frameAcquisitionDuration = 0.0; //issue369
 	float XYSpacing[4] = {NAN, NAN, NAN, NAN};
+	float imagerYX[3] = {NAN, NAN, NAN};
 	bool iskXYSpacingVaries = false;
 	float patientPositionPrivate[4] = {NAN, NAN, NAN, NAN};
 	float patientPosition[4] = {NAN, NAN, NAN, NAN}; // used to compute slice direction for Philips 4D
@@ -6833,11 +6869,13 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			dcmStr(lLength, &buffer[lPos], mediaUID);
 			isRTDose = strcmp(mediaUID, "1.2.840.10008.5.1.4.1.1.481.2") == 0;
 			isBreastTomo = strcmp(mediaUID, "1.2.840.10008.5.1.4.1.1.13.1.3") == 0;
+			d.isRadiograph = projectionSOP(mediaUID) == 2;
+			d.isProjection = projectionSOP(mediaUID) > 0;
 			if (groupElement == (kSOPClassUID))
 				break;
 			// Philips "XX_" files
 			// see https://github.com/rordenlab/dcm2niix/issues/328
-			if (strstr(mediaUID, "1.2.840.10008.5.1.4.1.1.66.4") != NULL) // Segmentation Storage
+			if ((strstr(mediaUID, "1.2.840.10008.5.1.4.1.1.66.4") != NULL) || (strstr(mediaUID, "1.2.840.10008.5.1.4.1.1.66.7") != NULL)) // Segmentation, Label Map Segmentation
 				d.isDerived = true;										  // Segmentation IOD, issue 572
 			else if (strstr(mediaUID, "1.2.840.10008.5.1.4.1.1.66") != NULL)
 				d.isRawDataStorage = true; // e.g. Raw Data IOD, https://dicom.nema.org/dicom/2013/output/chtml/part04/sect_i.4.html
@@ -6880,6 +6918,12 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			d.instanceUidCrc = mz_crc32X((unsigned char *)&d.instanceUID, strlen(d.instanceUID));
 			break;
 		}
+		case kSOPInstanceUID: // fallback for headerless files (no Part 10 meta): SEG/radiograph/RT Dose never stack distinct instances
+			if ((sqDepth == 0) && (d.instanceUID[0] == '\0')) {
+				dcmStr(lLength, &buffer[lPos], d.instanceUID);
+				d.instanceUidCrc = mz_crc32X((unsigned char *)&d.instanceUID, strlen(d.instanceUID));
+			}
+			break;
 		case kTransferSyntax: {
 			// if (sqDepth04000561 >= 0) break;
 			char transferSyntax[kDICOMStr] = "";
@@ -6920,14 +6964,14 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			} else if (strcmp(transferSyntax, "1.2.840.10008.1.2.4.203") == 0) {
 				d.compressionScheme = kCompressJP2K; // High-Throughput JPEG 2000 issue 897
 			} else if ((strcmp(transferSyntax, "1.2.840.10008.1.2.1.99") == 0)) {
-				// n.b. Deflate compression applied applies to the encoding of the **entire** DICOM Data Set, not just image data
-				//  see https://www.medicalconnections.co.uk/kb/Transfer-Syntax/
-				// #ifndef myDisableZLib
-				// d.compressionScheme = kCompressDeflate;
-				// #else
+				// Deflate encodes the **entire** data set after the file meta group, not just the pixels:
+				// nii_loadDirCore re-reads an inflated temporary copy (isDeflated)
+#ifdef myDisableZLib
 				printWarning("Unsupported transfer syntax '%s' (inflate files with 'dcmconv +te gz.dcm raw.dcm' or 'gdcmconv -w gz.dcm raw.dcm)'\n", transferSyntax);
+#else
+				d.isDeflated = true;
+#endif
 				d.imageStart = 1; // abort as invalid (imageStart MUST be >128)
-								  // #endif
 			} else if ((compressFlag != kCompressNone) && (strcmp(transferSyntax, "1.2.840.10008.1.2.4.91") == 0)) {
 				d.compressionScheme = kCompressJP2K;
 				// printMessage("JPEG2000 support is new: please validate conversion\n");
@@ -7964,7 +8008,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kPhotometricInterpretation: {
 			char interp[kDICOMStr] = "";
 			dcmStr(lLength, &buffer[lPos], interp);
-			if (strcmp(interp, "PALETTE_COLOR") == 0)
+			if (strcmp(interp, "PALETTE COLOR") == 0)
 				isPaletteColor = true;
 			if (strncmp(interp, "YBR_FULL", 8) == 0)
 				d.isYBRfull = true;
@@ -7988,6 +8032,10 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			break;
 		case kDim1:
 			d.xyzDim[1] = dcmInt(lLength, &buffer[lPos], d.isLittleEndian);
+			break;
+		case kImagerPixelSpacing: // Row,Column at the detector: projection spacing when PixelSpacing is absent
+			if (sqDepth == 0)
+				dcmMultiFloat(lLength, (char *)&buffer[lPos], 2, imagerYX);
 			break;
 		// order is Row,Column e.g. YX
 		case kXYSpacing: {
@@ -9940,6 +9988,10 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	// Retain a total only when it describes whole volumes beyond the explicit GE spatial count.
 	if ((d.manufacturer == kMANUFACTURER_GE) && (locationsInAcquisitionGE > 0) && (imagesInAcquisition > locationsInAcquisitionGE) && ((imagesInAcquisition % locationsInAcquisitionGE) == 0))
 		d.imagesInAcquisitionGE = imagesInAcquisition;
+	if (d.isProjection && isnan(XYSpacing[1]) && (imagerYX[1] > 0) && (imagerYX[2] > 0)) { // detector plane: not corrected for magnification
+		d.xyzMM[1] = imagerYX[2];
+		d.xyzMM[2] = imagerYX[1];
+	}
 	if (isBreastTomo && (!(XYSpacing[1] > 0) || !(XYSpacing[2] > 0) || isXYSpacingPartial)) {
 		d.isUncalibratedTomo = true;
 		printWarning("Breast tomosynthesis lacks PixelSpacing (0028,0030): distances and scanner coordinates are uncalibrated\n");
@@ -10019,10 +10071,10 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	//  d.seriesNum = d.seriesNum + (100*coilNum);
 	// if (d.echoNum > 1) //segment images with multiple echoes
 	//  d.seriesNum = d.seriesNum + (kEchoMult*d.echoNum);
-	if (isPaletteColor) {
-		d.isValid = false;
-		d.isDerived = true; // to my knowledge, palette images always derived
-		printWarning("Photometric Interpretation 'PALETTE COLOR' not supported\n");
+	static bool isPaletteWarned = false;									   // once per run, not per slice
+	if (isPaletteColor && (d.modality != kMODALITY_SEG) && !isPaletteWarned) { // a SEG label map's palette only colors its labels
+		isPaletteWarned = true;
+		printWarning("PALETTE COLOR saved as palette indices: color lookup table not applied\n");
 	}
 	if ((isHasBMatrix) && (!isHasBVec))
 		printWarning("Underspecified BMatrix without BVector (issue 265)\n");
