@@ -7,6 +7,7 @@
 #include "print.h"
 #include <math.h>
 #include <stdbool.h> //requires VS 2015 or later
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -232,20 +233,26 @@ unsigned char *readEcat7(const char *fname, struct TDICOMdata *dcm, struct nifti
 	size_t *imgOffsets = (size_t *)malloc(sizeof(size_t) * (kMaxVols));
 	float *imgSlopes = (float *)malloc(sizeof(float) * (kMaxVols));
 	ecat_img_hdr ihdrN;
-	while ((lhdr.hdr[0] + lhdr.hdr[3]) == 31) { // while valid list
-		if (num_vol > 0) {						// read the next list
+	while (num_vol < kMaxVols) { // bound stops a corrupt cyclic list looping forever
+		if (num_vol > 0) {			 // read the next list
+			if (lhdr.hdr[1] == 2)
+				break; // circular list links back to the first directory (block 2) after a full final list
 			fseek(f, 512 * (lhdr.hdr[1] - 1), SEEK_SET);
 			nRead = fread(&lhdr, 512, 1, f);
 			if (nRead != 1) {
 				printMessage("Error reading ECAT file (yet another list header)\n");
 				fclose(f);
+				free(imgOffsets);
+				free(imgSlopes);
 				return NULL;
 			}
 			if (swapEndian)
 				nifti_swap_4bytes(128, &lhdr.hdr[0]);
 		}
-		if ((lhdr.hdr[0] + lhdr.hdr[3]) != 31)
-			break; // if valid list
+		if ((lhdr.hdr[3] < 0) || (lhdr.hdr[3] > 31) || (lhdr.hdr[0] != 31 - lhdr.hdr[3])) { // r[31][4]; fail rather than truncate the series
+			isAbort = true;
+			break;
+		}
 		if (lhdr.hdr[3] < 1)
 			break;
 		for (int k = 0; k < lhdr.hdr[3]; k++) {
@@ -255,6 +262,8 @@ unsigned char *readEcat7(const char *fname, struct TDICOMdata *dcm, struct nifti
 			if (nRead != 1) {
 				printMessage("Error reading ECAT file (yet another image header)\n");
 				fclose(f);
+				free(imgOffsets);
+				free(imgSlopes);
 				return NULL;
 			}
 			if (swapEndian) {
@@ -305,22 +314,57 @@ unsigned char *readEcat7(const char *fname, struct TDICOMdata *dcm, struct nifti
 		free(imgSlopes);
 		return NULL;
 	}
+	// int16 dims from file; below, volume bytes and total voxels use int math, allocations size_t (32-bit on wasm)
+	if ((ihdr.x_dimension < 1) || (ihdr.y_dimension < 1) || (ihdr.z_dimension < 1)) {
+		printMessage("Invalid ECAT image dimensions (%dx%dx%d)\n", ihdr.x_dimension, ihdr.y_dimension, ihdr.z_dimension);
+		fclose(f);
+		free(imgOffsets);
+		free(imgSlopes);
+		return NULL;
+	}
+	int64_t voxPerVol = (int64_t)ihdr.x_dimension * ihdr.y_dimension * ihdr.z_dimension;
+	int64_t nVox = voxPerVol * num_vol;
+	int outBytesPerVoxel = isScaleFactorVaries ? 4 : bytesPerVoxel; // varying scale widens int16 to float32
+	if ((voxPerVol * outBytesPerVoxel > INT_MAX) || (nVox > INT_MAX) || ((uint64_t)nVox * outBytesPerVoxel > SIZE_MAX)) {
+		printMessage("ECAT image too large (%lld voxels)\n", (long long)nVox);
+		fclose(f);
+		free(imgOffsets);
+		free(imgSlopes);
+		return NULL;
+	}
 	// load image data
 	unsigned char *img = NULL;
 	if ((isScaleFactorVaries) && (bytesPerVoxel == 2)) { // we need to convert volumes from 16-bit to 32-bit to preserve scaling factors
 		int num_vox = ihdr.x_dimension * ihdr.y_dimension * ihdr.z_dimension;
 		size_t bytesPerVolumeIn = (size_t)(num_vox * bytesPerVoxel); // bytesPerVoxel == 2
 		unsigned char *imgIn = (unsigned char *)malloc(bytesPerVolumeIn);
+		if (imgIn == NULL) {
+			fclose(f);
+			free(imgOffsets);
+			free(imgSlopes);
+			return NULL;
+		}
 		int16_t *img16i = (int16_t *)imgIn;
 		bytesPerVoxel = 4;
 		size_t bytesPerVolume = (size_t)(num_vox * bytesPerVoxel);
 		img = (unsigned char *)malloc((size_t)(bytesPerVolume * num_vol));
+		if (img == NULL) {
+			free(imgIn);
+			fclose(f);
+			free(imgOffsets);
+			free(imgSlopes);
+			return NULL;
+		}
 		float *img32 = (float *)img;
 		for (int v = 0; v < num_vol; v++) {
 			fseek(f, imgOffsets[v] * 512, SEEK_SET);
 			nRead = fread(&imgIn[0], 1, bytesPerVolumeIn, f);
 			if (nRead != bytesPerVolumeIn) {
 				printMessage("%zu Error reading ECAT file (offset %zu bytes %zu)\n", nRead, imgOffsets[v] * 512, bytesPerVolumeIn);
+				free(imgIn);
+				free(img);
+				free(imgOffsets);
+				free(imgSlopes);
 				fclose(f);
 				return NULL;
 			}
@@ -331,6 +375,7 @@ unsigned char *readEcat7(const char *fname, struct TDICOMdata *dcm, struct nifti
 			for (int i = 0; i < num_vox; i++)
 				img32[i + volOffset] = (img16i[i] * scale);
 		}
+		free(imgIn);
 		// we have applied the scale factors to the data, so eliminate them
 		ihdr.scale_factor = 1.0;
 		mhdr.ecat_calibration_factor = 1.0;
@@ -338,11 +383,20 @@ unsigned char *readEcat7(const char *fname, struct TDICOMdata *dcm, struct nifti
 	} else { // if isScaleFactorVaries else simple conversion
 		size_t bytesPerVolume = ihdr.x_dimension * ihdr.y_dimension * ihdr.z_dimension * bytesPerVoxel;
 		img = (unsigned char *)malloc(bytesPerVolume * num_vol);
+		if (img == NULL) {
+			fclose(f);
+			free(imgOffsets);
+			free(imgSlopes);
+			return NULL;
+		}
 		for (int v = 0; v < num_vol; v++) {
 			fseek(f, imgOffsets[v] * 512, SEEK_SET);
 			size_t sz = fread(&img[v * bytesPerVolume], 1, bytesPerVolume, f);
 			if (sz != bytesPerVolume) {
 				free(img);
+				fclose(f);
+				free(imgOffsets);
+				free(imgSlopes);
 				return NULL;
 			}
 		}
