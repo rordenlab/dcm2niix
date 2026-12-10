@@ -950,6 +950,7 @@ struct TDICOMdata clear_dicom_data() {
 	d.is3DAcq = false;				  // e.g. MP-RAGE, SPACE, TFE
 	d.is2DAcq = false;				  //
 	d.isDerived = false;			  // 0008,0008 = DERIVED,CSAPARALLEL,POSDISP
+	d.isGSP = false;			  // 0008,0008 = DERIVED,CSAPARALLEL,POSDISP
 	d.isNoRF = false;				  // 0021,1175 Siemens NOISE: RF-off volume, BIDS _noRF
 	d.isSegamiOasis = false;		  // these images do not store spatial coordinates
 	d.isBVecWorldCoordinates = false; // bvecs can be in image space (GE) or world coordinates (Siemens)
@@ -6389,6 +6390,8 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 				d.isRealIsPhaseMapHz = true;
 				isRealIsPhaseMapHz = true;
 			}
+			if (strstr(d.imageType, "GSP"))
+				d.isDerived = true;
 			if ((slen > 5) && strstr(d.imageType, "_ADC_"))
 				d.isDerived = true;
 			if ((slen > 5) && strstr(d.imageType, "_TRACEW_"))
