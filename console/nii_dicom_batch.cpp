@@ -7392,6 +7392,57 @@ void removeSclSlopeInter(struct nifti_1_header *hdr, unsigned char *img) {
 	// printWarning("NRRD unable to record scl_slope/scl_inter %g/%g\n", hdr->scl_slope, hdr->scl_inter);
 }
 
+unsigned char *nii_sclToFloat32(unsigned char *img, struct nifti_1_header *hdr, int isVerbose) {
+	// MGH has no scl_slope scl_inter and NRRD readers ignore oldmin/oldmax:
+	//  store scaled integers that removeSclSlopeInter() could not fold as float
+	if (isSameFloat(hdr->scl_inter, 0.0) && isSameFloat(hdr->scl_slope, 1.0))
+		return img;
+	if ((hdr->datatype != DT_UINT8) && (hdr->datatype != DT_INT8) && (hdr->datatype != DT_INT16) && (hdr->datatype != DT_UINT16) && (hdr->datatype != DT_INT32) && (hdr->datatype != DT_UINT32))
+		return img; // float data or RGB
+	size_t nVox = 1;
+	for (int i = 1; i < 8; i++)
+		if (hdr->dim[i] > 1)
+			nVox = nVox * hdr->dim[i];
+	float *imOut32 = (float *)malloc(nVox * sizeof(float));
+	if (imOut32 == NULL)
+		return img;
+	float slope = hdr->scl_slope;
+	float inter = hdr->scl_inter;
+	if (hdr->datatype == DT_UINT8) {
+		uint8_t *in = (uint8_t *)img;
+		for (size_t i = 0; i < nVox; i++)
+			imOut32[i] = (in[i] * slope) + inter;
+	} else if (hdr->datatype == DT_INT8) {
+		int8_t *in = (int8_t *)img;
+		for (size_t i = 0; i < nVox; i++)
+			imOut32[i] = (in[i] * slope) + inter;
+	} else if (hdr->datatype == DT_INT16) {
+		int16_t *in = (int16_t *)img;
+		for (size_t i = 0; i < nVox; i++)
+			imOut32[i] = (in[i] * slope) + inter;
+	} else if (hdr->datatype == DT_UINT16) {
+		uint16_t *in = (uint16_t *)img;
+		for (size_t i = 0; i < nVox; i++)
+			imOut32[i] = (in[i] * slope) + inter;
+	} else if (hdr->datatype == DT_INT32) {
+		int32_t *in = (int32_t *)img;
+		for (size_t i = 0; i < nVox; i++)
+			imOut32[i] = (in[i] * slope) + inter;
+	} else {
+		uint32_t *in = (uint32_t *)img;
+		for (size_t i = 0; i < nVox; i++)
+			imOut32[i] = (in[i] * slope) + inter;
+	}
+	free(img);
+	hdr->scl_slope = 1.0;
+	hdr->scl_inter = 0.0;
+	hdr->datatype = DT_FLOAT32;
+	hdr->bitpix = 32;
+	if (isVerbose)
+		printMessage("Converted scaled integers to float32 (slope %g intercept %g)\n", slope, inter);
+	return (unsigned char *)imOut32;
+} // nii_sclToFloat32()
+
 int nii_saveNII(char *niiFilename, struct nifti_1_header hdr, unsigned char *im, struct TDCMopts opts, struct TDICOMdata d, const char *hdrExt = NULL) {
 #ifdef USING_R
 	ImageList *images = (ImageList *)opts.imageList;
@@ -12793,6 +12844,8 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 	// Indicates success or failure of the (last) save
 	if (opts.saveFormat != kSaveFormatNIfTI)
 		removeSclSlopeInter(&hdr0, imgM);
+	if ((opts.saveFormat == kSaveFormatMGH) || (opts.saveFormat == kSaveFormatNRRD))
+		imgM = nii_sclToFloat32(imgM, &hdr0, opts.isVerbose);
 	// printMessage(" x--> %d ----\n", nConvert);
 	if (!opts.isRGBplanar)						  // save RGB as packed RGBRGBRGB... instead of planar RRR..RGGG..GBBB..B
 		imgM = nii_planar2rgb(imgM, &hdr0, true); // NIfTI is packed while Analyze was planar
