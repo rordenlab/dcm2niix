@@ -14405,7 +14405,7 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 		goto segExit;
 	}
 	if ((d->bitsAllocated != (isLabelMap ? d->bitsAllocated : 1)) || (isLabelMap && (d->bitsAllocated != 8) && (d->bitsAllocated != 16)) || (d->compressionScheme != kCompressNone) || (d->samplesPerPixel != 1)) {
-		printError("DICOM SEG must be uncompressed 1-bit BINARY or 8/16-bit LABELMAP (bits %d): %s\n", d->bitsAllocated, fname);
+		printError("DICOM SEG must be 1-bit BINARY or 8/16-bit LABELMAP without JPEG or RLE compression (bits %d): %s\n", d->bitsAllocated, fname);
 		goto segExit;
 	}
 	if (!d->isValid) { // e.g. per-frame orientation varies (issue 894); -s y does not filter these
@@ -14414,6 +14414,10 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 	}
 	if ((nFrame < 1) || (nFrame > kMaxSlice2D) || (seg->nFrame != nFrame) || !(nLen > 0.0)) {
 		printError("DICOM SEG has %d frames but %d per-frame functional groups (or no orientation): %s\n", nFrame, seg->nFrame, fname);
+		goto segExit;
+	}
+	if ((uint64_t)nFrame * nxy * (isLabelMap ? d->bitsAllocated / 8 : 1) > SIZE_MAX) { // bit or byte offsets wrap with a 32-bit size_t (WASM)
+		printError("DICOM SEG too large for this build: %s\n", fname);
 		goto segExit;
 	}
 	for (int k = 0; k < 3; k++)
@@ -14477,18 +14481,23 @@ static int saveDcm2NiiSEG(int nConvert, struct TDCMsort dcmSort[], struct TDICOM
 		}
 	}
 	{
-		size_t nBytes = isLabelMap ? (size_t)nFrame * nxy * (d->bitsAllocated / 8) : ((size_t)nFrame * nxy + 7) >> 3;
+		size_t nBytes = isLabelMap ? (size_t)nFrame * nxy * (d->bitsAllocated / 8) : (size_t)(((uint64_t)nFrame * nxy + 7) >> 3);
 		bits = (unsigned char *)malloc(nBytes);
-		FILE *fp = fopen(fname, "rb");
-		size_t nRead = 0;
-		if (fp) {
-			fseek(fp, d->imageStart, SEEK_SET);
-			nRead = fread(bits, 1, nBytes, fp);
-			fclose(fp);
-		}
-		if (nRead != nBytes) {
-			printError("Unable to read %zu bytes of SEG pixel data: %s\n", nBytes, fname);
-			goto segExit;
+		if (isEncapsulatedNative(d->transferSyntax)) {
+			if (!nii_readEncapsulatedNative(fname, d, (uint64_t)nxy * d->bitsAllocated, nFrame, bits))
+				goto segExit;
+		} else {
+			FILE *fp = fopen(fname, "rb");
+			size_t nRead = 0;
+			if (fp) {
+				fseek(fp, d->imageStart, SEEK_SET);
+				nRead = fread(bits, 1, nBytes, fp);
+				fclose(fp);
+			}
+			if (nRead != nBytes) {
+				printError("Unable to read %zu bytes of SEG pixel data: %s\n", nBytes, fname);
+				goto segExit;
+			}
 		}
 	}
 	if (isLabelMap) { // frames are label planes: place each on its slice
@@ -15283,6 +15292,65 @@ static void removeInflated(struct TSearchList *nameList, bool *isInflated, size_
 	free(isInflated);
 }
 
+// Encapsulated Uncompressed (.1.98) and Deflated Image Frame (.8.1): after the Basic Offset Table item each frame fills
+// exactly one item (PS3.5 A.4.11, A.4.13). Writes the frames to out as one native pixel stream.
+bool nii_readEncapsulatedNative(const char *fname, const struct TDICOMdata *d, uint64_t frameBits, int nFrames, unsigned char *out) {
+	// bit counts are 64-bit: 512 MB wraps a 32-bit size_t (WASM)
+	size_t frameBytes = (size_t)((frameBits + 7) >> 3);
+	size_t paddedBytes = frameBytes + (frameBytes & 1);
+	FILE *fp = ((frameBytes > 0) && (paddedBytes < INT_MAX)) ? fopen(fname, "rb") : NULL;
+	unsigned char *frame = fp ? (unsigned char *)malloc(paddedBytes) : NULL;
+	bool ok = frame && out && (fseek(fp, d->imageStart, SEEK_SET) == 0);
+	if (ok && (frameBits & 7))
+		memset(out, 0, (size_t)((nFrames * frameBits + 7) >> 3));
+	unsigned char item[8] = {0};
+	const unsigned char kItem[4] = {0xFE, 0xFF, 0x00, 0xE0};
+	for (int f = -1; ok && (f < nFrames); f++) { // -1: offset table
+		ok = (fread(item, 1, 8, fp) == 8) && (memcmp(item, kItem, 4) == 0);
+		uint32_t len = (uint32_t)item[4] | ((uint32_t)item[5] << 8) | ((uint32_t)item[6] << 16) | ((uint32_t)item[7] << 24);
+		if (!ok)
+			break;
+		if (f < 0) {
+			ok = (len <= INT_MAX) && (fseek(fp, (long)len, SEEK_CUR) == 0);
+			continue;
+		}
+		size_t n = len;
+#ifndef myDisableZLib
+		if (strcmp(d->transferSyntax, "1.2.840.10008.1.2.8.1") == 0) {
+			unsigned char *cmp = (len > 0) ? (unsigned char *)malloc(len) : NULL;
+			z_stream s;
+			memset(&s, 0, sizeof(z_stream));
+			ok = cmp && (fread(cmp, 1, len, fp) == len) && (inflateInit2(&s, -15) == Z_OK); // raw deflate, no zlib header
+			if (ok) {
+				s.next_in = cmp;
+				s.avail_in = len;
+				s.next_out = frame;
+				s.avail_out = (unsigned int)paddedBytes;
+				ok = inflate(&s, Z_FINISH) == Z_STREAM_END;
+				n = s.total_out;
+				inflateEnd(&s);
+			}
+			free(cmp);
+		} else
+#endif
+			ok = (len <= paddedBytes) && (fread(frame, 1, len, fp) == len);
+		ok = ok && ((n == frameBytes) || (n == paddedBytes));
+		if (!ok)
+			break;
+		if ((frameBits & 7) == 0)
+			memcpy(out + (size_t)f * frameBytes, frame, frameBytes);
+		else // each item starts on a byte boundary, native frames do not
+			for (uint64_t i = 0, b = f * frameBits; i < frameBits; i++, b++)
+				out[b >> 3] |= ((frame[i >> 3] >> (i & 7)) & 1) << (b & 7);
+	}
+	if (fp)
+		fclose(fp);
+	free(frame);
+	if (!ok)
+		printError("Unable to read %d encapsulated frame(s) of %zu bytes: %s\n", nFrames, frameBytes, fname);
+	return ok;
+}
+
 int singleDICOM(struct TDCMopts *opts, char *fname) {
 	if (isDICOMfile(fname) == 0) {
 		printError("Not a DICOM image : %s\n", fname);
@@ -15306,6 +15374,12 @@ int singleDICOM(struct TDCMopts *opts, char *fname) {
 	int ret = EXIT_FAILURE;
 	if (dcmList[0].isDeflated) // inflate failed: never save the undecoded data set
 		goto singleExit;
+	if (dcmList[0].imageStart == 1) { // parser abort marker (unsupported transfer syntax, waveform): never save undecoded data
+		if (dcmList[0].compressionScheme == kCompressJP2K)
+			printWarning("Unsupported JPEG2000 transfer syntax (use dcm2niix compiled with OpenJPEG)\n");
+		ret = kEXIT_NO_VALID_FILES_FOUND;
+		goto singleExit;
+	}
 	// dcmList[0] = readDICOMv(nameList.str[0], opts->isVerbose, opts->compressFlag, dti4D); //ignore compile warning - memory only freed on first of 2 passes
 	if (opts->isIgnoreSeriesInstanceUID)
 		dcmList[0].seriesUidCrc = dcmList[0].seriesNum;
