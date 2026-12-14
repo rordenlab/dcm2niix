@@ -4,7 +4,7 @@ Use this when a change crosses module boundaries, changes save-chain behavior, o
 
 ## Core Flow
 
-`main_console.cpp` parses CLI and orchestrates conversion. `nii_dicom_batch.cpp` scans directories, groups series, assembles 3D/4D images, writes BIDS sidecars, and owns physio/ReproIn/MRS special paths. `nii_dicom.cpp` parses DICOM into `TDICOMdata` and owns most vendor-specific tag behavior. `nifti1_io_core.cpp` writes NIfTI/JSON/reorientation. `nii_foreign.cpp` handles PAR/REC. `nii_ortho.cpp` handles reorientation/cropping/resampling. `dicom_fragments.{h,cpp}` owns multi-fragment single-frame encapsulation. `reproin.cpp` is the C-side one-pass `-f %H` parser; `tools/reproinx.py` is the cross-series finisher.
+`main_console.cpp` parses CLI and orchestrates conversion. `nii_dicom_batch.cpp` scans directories, groups series, assembles 3D/4D images, writes BIDS sidecars, and owns physio/ReproIn/MRS special paths. `nii_dicom.cpp` parses DICOM into `TDICOMdata` and owns most vendor-specific tag behavior. `nifti1_io_core.cpp` writes NIfTI/JSON/reorientation. `nii_foreign.cpp` handles ECAT7 (PAR/REC is `nii_readParRec` in `nii_dicom.cpp`). `nii_ortho.cpp` handles reorientation/cropping/resampling. `dicom_fragments.{h,cpp}` owns multi-fragment single-frame encapsulation. `reproin.cpp` is the C-side one-pass `-f %H` parser; `tools/reproinx.py` is the cross-series finisher.
 
 ## Load-Bearing Ownership
 

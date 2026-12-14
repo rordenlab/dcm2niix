@@ -1268,6 +1268,7 @@ struct TDICOMdata clear_dicom_data() {
 	d.isLittleEndian = true; // DICOM initially always little endian
 	d.converted2NII = 0;
 	d.numberOfDiffusionDirectionGE = -1;
+	d.numberOfDiffusionT2GE = -1;
 	d.velocityEncodeScaleGE = 1.0;
 	d.phaseEncodingGE = kGE_PHASE_ENCODING_POLARITY_UNKNOWN;
 	d.rtia_timerGE = -1.0;
@@ -2800,8 +2801,8 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 		if (strlen(buff) < 1)
 			continue;
 		if (buff[0] == '#') { // comment
-			char Comment[7][50];
-			sscanf(buff, "# %s %s %s %s %s %s V%s\n", Comment[0], Comment[1], Comment[2], Comment[3], Comment[4], Comment[5], Comment[6]);
+			char Comment[7][50] = {{0}};
+			sscanf(buff, "# %49s %49s %49s %49s %49s %49s V%49s\n", Comment[0], Comment[1], Comment[2], Comment[3], Comment[4], Comment[5], Comment[6]);
 			if ((strcmp(Comment[0], "sl") == 0) && (strcmp(Comment[1], "ec") == 0)) {
 				num3DExpected = maxNumberOfGradientOrients * maxNumberOfDiffusionValues * maxNumberOfLabels * maxNumberOfCardiacPhases * maxNumberOfEchoes * maxNumberOfDynamics * maxNumberOfMixes;
 				num2DExpected = d.xyzDim[3] * num3DExpected;
@@ -2811,6 +2812,7 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 								 d.xyzDim[3], maxNumberOfGradientOrients, maxNumberOfDiffusionValues,
 								 maxNumberOfCardiacPhases, maxNumberOfEchoes, maxNumberOfDynamics, maxNumberOfMixes, maxNumberOfLabels);
 					free(cols);
+					fclose(fp);
 					return d;
 				}
 			}
@@ -2819,6 +2821,8 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 				parVers = (int)round(atof(Comment[6]) * 10); // 4.2 = 42 etc
 				if (parVers <= 29) {
 					printMessage("Unsupported old PAR version %0.2f (use dicm2nii)\n", parVers / 10.0);
+					free(cols);
+					fclose(fp);
 					return d;
 					// nCols = 26; //e.g. PAR 3.0 has 26 relevant columns
 				}
@@ -2855,7 +2859,7 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 			char Comment[9][50];
 			for (int i = 0; i < 9; i++)
 				strcpy(Comment[i], "");
-			sscanf(buff, ". %s %s %s %s %s %s %s %s %s\n", Comment[0], Comment[1], Comment[2], Comment[3], Comment[4], Comment[5], Comment[6], Comment[7], Comment[8]);
+			sscanf(buff, ". %49s %49s %49s %49s %49s %49s %49s %49s %49s\n", Comment[0], Comment[1], Comment[2], Comment[3], Comment[4], Comment[5], Comment[6], Comment[7], Comment[8]);
 			if ((strcmp(Comment[0], "Acquisition") == 0) && (strcmp(Comment[1], "nr") == 0)) {
 				d.acquNum = atoi(Comment[3]);
 				d.seriesNum = d.acquNum;
@@ -2880,29 +2884,16 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 			if ((strcmp(Comment[0], "Repetition") == 0) && (strcmp(Comment[1], "time") == 0))
 				d.TR = (float)atof(Comment[4]);
 			if ((strcmp(Comment[0], "Patient") == 0) && (strcmp(Comment[1], "name") == 0)) {
-				strcpy(d.patientName, Comment[3]);
-				strcat(d.patientName, Comment[4]);
-				strcat(d.patientName, Comment[5]);
-				strcat(d.patientName, Comment[6]);
-				strcat(d.patientName, Comment[7]);
+				snprintf(d.patientName, kDICOMStr, "%s%s%s%s%s", Comment[3], Comment[4], Comment[5], Comment[6], Comment[7]);
 				cleanStr(d.patientName);
 				// printMessage("%s\n",d.patientName);
 			}
 			if ((strcmp(Comment[0], "Technique") == 0) && (strcmp(Comment[1], ":") == 0)) {
-				strcpy(d.patientID, Comment[2]);
-				strcat(d.patientID, Comment[3]);
-				strcat(d.patientID, Comment[4]);
-				strcat(d.patientID, Comment[5]);
-				strcat(d.patientID, Comment[6]);
-				strcat(d.patientID, Comment[7]);
+				snprintf(d.patientID, kDICOMStr, "%s%s%s%s%s%s", Comment[2], Comment[3], Comment[4], Comment[5], Comment[6], Comment[7]);
 				cleanStr(d.patientID);
 			}
 			if ((strcmp(Comment[0], "Protocol") == 0) && (strcmp(Comment[1], "name") == 0)) {
-				strcpy(d.protocolName, Comment[3]);
-				strcat(d.protocolName, Comment[4]);
-				strcat(d.protocolName, Comment[5]);
-				strcat(d.protocolName, Comment[6]);
-				strcat(d.protocolName, Comment[7]);
+				snprintf(d.protocolName, kDICOMStr, "%s%s%s%s%s", Comment[3], Comment[4], Comment[5], Comment[6], Comment[7]);
 				cleanStr(d.protocolName);
 			}
 			if ((strcmp(Comment[0], "Examination") == 0) && (strcmp(Comment[1], "name") == 0)) {
@@ -2914,11 +2905,7 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 				cleanStr(d.imageComments);
 			}
 			if ((strcmp(Comment[0], "Series") == 0) && (strcmp(Comment[1], "Type") == 0)) {
-				strcpy(d.seriesDescription, Comment[3]);
-				strcat(d.seriesDescription, Comment[4]);
-				strcat(d.seriesDescription, Comment[5]);
-				strcat(d.seriesDescription, Comment[6]);
-				strcat(d.seriesDescription, Comment[7]);
+				snprintf(d.seriesDescription, kDICOMStr, "%s%s%s%s%s", Comment[3], Comment[4], Comment[5], Comment[6], Comment[7]);
 				cleanStr(d.seriesDescription);
 #ifdef USING_DCM2NIIXFSWRAPPER
 				remove_specialchars(d.seriesDescription);
@@ -3002,6 +2989,7 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 		if (parVers < 20) {
 			printError("PAR files should have 'CLINICAL TRYOUT' line with a version from 2.0-4.2: %s\n", parname);
 			free(cols);
+			fclose(fp);
 			return d;
 		}
 		for (int i = 0; i <= nCols; i++)
@@ -3052,6 +3040,8 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 				if ((d.xyzDim[1] != cols[kXdim]) || (d.xyzDim[2] != cols[kYdim]) || (d.bitsAllocated != cols[kBitsPerVoxel])) {
 					printError("Slice dimensions or bit depth varies %s\n", parname);
 					printError("xDim %dv%d yDim %dv%d bits  %dv%d\n", d.xyzDim[1], (int)cols[kXdim], d.xyzDim[2], (int)cols[kYdim], d.bitsAllocated, (int)cols[kBitsPerVoxel]);
+					free(cols);
+					fclose(fp);
 					return d;
 				}
 			}
@@ -3206,6 +3196,7 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 							 d.xyzDim[3], maxNumberOfGradientOrients, maxNumberOfDiffusionValues,
 							 maxNumberOfCardiacPhases, maxNumberOfEchoes, maxNumberOfDynamics, maxNumberOfMixes, maxNumberOfLabels);
 				free(cols);
+				fclose(fp);
 				return d;
 			}
 			// dti4D->S[vol].V[0] = cols[kbval];
@@ -3820,6 +3811,15 @@ unsigned char *nii_loadImgCore(char *imgname, struct nifti_1_header hdr, int bit
 	size_t imgsz = nii_ImgBytes(hdr);
 	size_t imgszRead = imgsz;
 	size_t imageStart = imageStart32;
+	double endByte = hdr.bitpix / 8; // double: imgsz wraps at 4 GB with a 32-bit size_t (WASM)
+	for (int i = 1; i < 8; i++)
+		if (hdr.dim[i] > 1)
+			endByte *= hdr.dim[i];
+	endByte += imageStart;
+	if (endByte > (double)SIZE_MAX) {
+		printError("Image too large for this build: %s\n", imgname);
+		return NULL;
+	}
 	if (bitsAllocated == 1)
 		imgszRead = (imgsz + 7) >> 3;
 	if (bitsAllocated == 12)
@@ -3843,6 +3843,7 @@ unsigned char *nii_loadImgCore(char *imgname, struct nifti_1_header hdr, int bit
 		// https://www.nitrc.org/forum/message.php?msg_id=27155
 		printMessage("FileSize < (ImageSize+HeaderSize): %zu < (%zu+%zu) \n", fileLen, imgszRead, imageStart);
 		printWarning("File not large enough to store image data: %s\n", imgname);
+		fclose(file);
 		return NULL;
 	}
 	fseek(file, (long)imageStart, SEEK_SET);
@@ -3854,6 +3855,7 @@ unsigned char *nii_loadImgCore(char *imgname, struct nifti_1_header hdr, int bit
 	fclose(file);
 	if (sz < imgszRead) {
 		printError("Only loaded %zu of %zu bytes for %s\n", sz, imgszRead, imgname);
+		free(bImg);
 		return NULL;
 	}
 	if (bitsAllocated == 1)

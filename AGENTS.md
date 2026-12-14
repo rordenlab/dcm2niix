@@ -49,7 +49,7 @@ Domain hazards live in on-demand docs — read the relevant one before changing 
 - `nii_dicom.cpp` parses DICOM and vendor tags into `TDICOMdata`; most scanner gotchas live here.
 - `nii_dicom.cpp` also holds the WASM tile decoders `nii_decodeFrameRGBA`/`nii_decodeFrame` (J2K or JPEG-LS frame to RGBA8 or samples); rules in `docs/PARSER_GOTCHAS.md`.
 - `nii_dicom_batch.cpp` groups series, assembles volumes, writes NIfTI/BIDS, physio, reproin, and MRS paths; treat it as load-bearing.
-- `nifti1_io_core.cpp` writes NIfTI/JSON/reorientation; `nii_foreign.cpp` handles PAR/REC; `nii_ortho.cpp` handles orientation/crop/resample.
+- `nifti1_io_core.cpp` writes NIfTI/JSON/reorientation; `nii_foreign.cpp` handles ECAT7 (PAR/REC is `nii_readParRec` in `nii_dicom.cpp`); `nii_ortho.cpp` handles orientation/crop/resample.
 - `dicom_fragments.{h,cpp}` is the multi-fragment single-frame encapsulation helper for issue #1017.
 - `cmrr_uuid.h` is a header-only helper parsing the CMRR measurement UUID (Phoenix `sWipMemBlock.tFree` or physio payload header) for the `CMRRMeasurementUUID` sidecar key, and redacting it from `WipMemBlock` under `-ba y`.
 - Adding a `.cpp` requires updating all source-list surfaces: `console/CMakeLists.txt` (3 blocks), `console/makefile`, `console/windows.bat`, `console/notarize.sh`, `COMPILE.md`.
