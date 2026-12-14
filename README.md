@@ -26,6 +26,7 @@ This software should run on macOS, Linux and Windows typically without requiring
 DICOM provides many ways to store/compress image data, known as [transfer syntaxes](https://www.nitrc.org/plugins/mwiki/index.php/dcm2nii:MainPage#DICOM_Transfer_Syntaxes_and_Compressed_Images). The [COMPILE.md file describes details](./COMPILE.md) on how to enable different options to provide support for more formats.
 
  - The base code includes support for raw, run-length encoded, and classic JPEG lossless decoding.
+ - Encapsulated uncompressed and deflated image frames are supported. DICOM video (MPEG2, H.264, HEVC) is not converted.
  - Lossy JPEG is handled by the included [NanoJPEG](https://keyj.emphy.de/nanojpeg/). This support is modular: you can compile for [libjpeg-turbo](https://github.com/chris-allan/libjpeg-turbo) or disable it altogether.
  - JPEG-LS lossless support is optional, and can be provided by using [CharLS](https://github.com/team-charls/charls).
   - JPEG2000 lossy and lossless support is optional, and can be provided using [OpenJPEG](https://github.com/uclouvain/openjpeg) or [Jasper](https://www.ece.uvic.ca/~frodo/jasper/).

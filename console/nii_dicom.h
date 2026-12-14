@@ -420,6 +420,8 @@ int isDICOMfile(const char *fname); // 0=not DICOM, 1=DICOM, 2=NOTSURE(not part 
 void setQSForm(struct nifti_1_header *h, mat44 Q44i, bool isVerbose);
 int headerDcm2Nii2(struct TDICOMdata d, struct TDICOMdata d2, struct nifti_1_header *h, int isVerbose);
 int headerDcm2Nii(struct TDICOMdata d, struct nifti_1_header *h, bool isComputeSForm);
+bool isEncapsulatedNative(const char *transferSyntax); // native samples in encapsulated frames: compressionScheme stays kCompressNone
+bool nii_readEncapsulatedNative(const char *fname, const struct TDICOMdata *d, uint64_t frameBits, int nFrames, unsigned char *out); // in nii_dicom_batch.cpp, which includes zlib
 unsigned char *nii_loadImgXL(char *imgname, struct nifti_1_header *hdr, struct TDICOMdata dcm, bool iVaries, int compressFlag, int isVerbose, struct TDTI4D *dti4D);
 // nii_decodeFrameRGBA / nii_decodeFrame: one tile's codestream (JPEG 2000, or JPEG-LS in
 // JPEGLS=1 builds) to RGBA8 or to samples (DICOM-WSI display; see nii_dicom.cpp).

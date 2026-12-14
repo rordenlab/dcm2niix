@@ -18,7 +18,7 @@ Below is a list of possible return values from running dcm2niix.
 | ----------- | ----------------------------------------------------------- |
 | 0           | Success                                                     |
 | 1           | Unspecified error (see console output for details)          |
-| 2           | No DICOM images found in input folder                       |
+| 2           | No DICOM images found in input folder; also `-s y` when the file has an unsupported transfer syntax or is a waveform |
 | 3           | Exit from report version (result of `dcm2niix -v`)          |
 | 4           | Corrupt DICOM file (Irrecoverable error during conversion)  |
 | 5           | Input folder invalid                                        |

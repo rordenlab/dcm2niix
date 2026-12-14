@@ -1187,6 +1187,7 @@ struct TDICOMdata clear_dicom_data() {
 	d.isDeepLearning = false;
 	d.isYBRfull = false;
 	strcpy(d.deepLearningText, "");
+	strcpy(d.transferSyntax, ""); // headerless files never set it
 	// d.patientPositionNumPhilips = 0;
 	d.imageBytes = 0;
 	d.intenScale = 1;
@@ -3862,6 +3863,36 @@ unsigned char *nii_loadImgCore(char *imgname, struct nifti_1_header hdr, int bit
 	return bImg;
 } // nii_loadImgCore()
 
+bool isEncapsulatedNative(const char *transferSyntax) {
+#ifndef myDisableZLib
+	if (strcmp(transferSyntax, "1.2.840.10008.1.2.8.1") == 0) // Deflated Image Frame Compression
+		return true;
+#endif
+	return strcmp(transferSyntax, "1.2.840.10008.1.2.1.98") == 0; // Encapsulated Uncompressed
+}
+
+static unsigned char *nii_loadImgEncapsulatedNative(char *imgname, struct nifti_1_header hdr, struct TDICOMdata dcm) {
+	size_t imgsz = nii_ImgBytes(hdr), sliceBytes = nii_SliceBytes(hdr); // not Rows * Columns: hdr.dim is 16-bit and may have wrapped
+	int nFrames = (sliceBytes > 0) ? (int)(imgsz / sliceBytes) : 0; // 0: malformed, e.g. zero Samples per Pixel
+	uint64_t wantBytes = (uint64_t)dcm.xyzDim[1] * dcm.xyzDim[2] * (hdr.bitpix / 8);
+	if ((sliceBytes != wantBytes) || (nFrames != std::max(dcm.xyzDim[3], 1) * std::max(dcm.xyzDim[4], 1))) { // else hdr.dim or a 32-bit size wrapped
+		printError("Image size is invalid or too large for this build: %s\n", imgname);
+		return NULL;
+	}
+	bool isPacked = (dcm.bitsAllocated == 1) || (dcm.bitsAllocated == 12);
+	uint64_t frameBits = (uint64_t)(sliceBytes / (hdr.bitpix / 8)) * (isPacked ? dcm.bitsAllocated : hdr.bitpix);
+	unsigned char *bImg = (unsigned char *)malloc(imgsz);
+	if (!nii_readEncapsulatedNative(imgname, &dcm, frameBits, nFrames, bImg)) {
+		free(bImg);
+		return NULL;
+	}
+	if (dcm.bitsAllocated == 1)
+		conv1bit16bit(bImg, hdr);
+	if (dcm.bitsAllocated == 12)
+		conv12bit16bit(bImg, hdr);
+	return bImg;
+}
+
 unsigned char *nii_planar2rgb(unsigned char *bImg, struct nifti_1_header *hdr, int isPlanar) {
 	if (bImg == NULL || hdr->datatype != DT_RGB24 || isPlanar == 0)
 		return bImg;
@@ -5073,7 +5104,9 @@ unsigned char *nii_loadImgXLCore(char *imgname, struct nifti_1_header *hdr, stru
 		if (dcm.compressionScheme == kCompressJP2K) {
 		printMessage("%d Unable to decompress DICOM transfer syntax '%s'\n", compressFlag, dcm.transferSyntax);
 		return NULL;
-	} else
+	} else if (isEncapsulatedNative(dcm.transferSyntax))
+		img = nii_loadImgEncapsulatedNative(imgname, *hdr, dcm);
+	else
 		img = nii_loadImgCore(imgname, *hdr, dcm.bitsAllocated, dcm.imageStart);
 	if (img == NULL)
 		return img;
@@ -6934,6 +6967,8 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			strcpy(d.transferSyntax, transferSyntax);
 			if (strcmp(transferSyntax, "1.2.840.10008.1.2.1") == 0)
 				; // default isExplicitVR=true; //d.isLittleEndian=true
+			else if (isEncapsulatedNative(transferSyntax))
+				; // parsed as native: imageStart is the Basic Offset Table item, nii_readEncapsulatedNative walks the frames
 			else if (strcmp(transferSyntax, "1.2.840.10008.1.2.4.50") == 0) {
 				d.compressionScheme = kCompress50;
 				// printMessage("Lossy JPEG: please decompress with Osirix or dcmdjpg. %s\n", transferSyntax);
@@ -6986,7 +7021,10 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			else {
 				if (lLength < 1) //"1.2.840.10008.1.2"
 					printWarning("Missing transfer syntax: assuming default (1.2.840.10008.1.2)\n");
-				else {
+				else if (strncmp(transferSyntax, "1.2.840.10008.1.2.4.10", 22) == 0) { // .100 to .108: MPEG2, H.264, HEVC
+					printWarning("DICOM video is not converted (transfer syntax '%s'): %s\n", transferSyntax, fname);
+					d.imageStart = 1; // abort as invalid (imageStart MUST be >128)
+				} else {
 					printWarning("Unsupported transfer syntax '%s' (see www.nitrc.org/plugins/mwiki/index.php/dcm2nii:MainPage)\n", transferSyntax);
 					d.imageStart = 1; // abort as invalid (imageStart MUST be >128)
 				}
