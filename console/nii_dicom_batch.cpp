@@ -15953,6 +15953,7 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 	for (int i = 0; i < (int)nDcm; i++) {
 		if ((isExt(nameList.str[i], ".par")) && (isDICOMfile(nameList.str[i]) < 1)) {
 			// strcpy(opts->indir, nameList.str[i]); //set to original file name, not path
+			dcmList[i] = clear_dicom_data();
 			dcmList[i].converted2NII = 1;
 			int ret = convert_parRec(nameList.str[i], *opts);
 			if (ret == EXIT_SUCCESS)
