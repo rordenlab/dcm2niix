@@ -79,9 +79,10 @@ These fields are present regardless of modality (e.g. MR, CT, PET).
 | Field                    | Unit | Comments            | Defined By |
 |--------------------------|------|---------------------|------------|
 | BodyPart                 |      | DICOM tag 0018,0015 | B          |
-| PatientPosition          |      | DICOM tag 0020,0032 | D          |
+| PatientPosition          |      | DICOM tag 0018,5100 | D          |
+| ContrastBolusIngredient  |      | DICOM tag 0018,1048 (BIDS values only) | B          |
 | ProcedureStepDescription |      | DICOM tag 0040,0254 | D          |
-| SoftwareVersions         |      | DICOM tag 0020,1020 | B          |
+| SoftwareVersions         |      | DICOM tag 0018,1020 | B          |
 | StudyDescription         |      | DICOM tag 0008,1030 | D          |
 | SeriesDescription        |      | DICOM tag 0008,103E | D          |
 | ProtocolName             |      | DICOM tag 0018,1030 | D          |

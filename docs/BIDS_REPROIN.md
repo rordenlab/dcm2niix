@@ -41,6 +41,7 @@ Multi-delay pCASL (Siemens XA `tgse_pcasl_loft`, LOFT/Danny Wang) → BIDS ASL. 
 - Gantry-tilt CT: the raw (non-`_Tilt`) sform places every slice at its ImagePositionPatient, and `pixdim[3]` is the voxel thickness (pixdim x*y*z = voxel volume; an Enhanced CT without SpacingBetweenSlices previously stored the bed step).
 - `--interpolated n` skips the resampled `_Tilt` and `_Eq` outputs.
 - Overlay planes (60xx) of a 4D stack (e.g. a two-frame surview) write `_ROI<n>` with one volume per frame; it was an empty 3D plane.
+- `ContrastBolusIngredient` (0018,1048) is written for any modality, from the first image of each output, if it is a single value BIDS permits (issue 1077). Nested copies are ignored (they can describe a referenced image). Not read: `ContrastBolusIngredientCodeSequence` (0018,9338, enhanced DICOM) and free-text `ContrastBolusAgent` (0018,0010, not a BIDS field).
 
 ## Behaviour Changes (v1.0.20261024)
 
