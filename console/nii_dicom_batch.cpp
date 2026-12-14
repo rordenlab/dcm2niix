@@ -12919,8 +12919,15 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		free(sliceMMarray);
 	}
 	// 3D-EPI vs 3D SPACE/MPRAGE/ETC
-	if ((opts.isRotate3DAcq) && (opts.isCrop) && (dcmList[indx0].is3DAcq) && (!dcmList[indx0].isEPI) && (hdr0.dim[3] > 1) && (hdr0.dim[0] < 4)) // for T1 scan: && (dcmList[indx0].TE < 25)
-		returnCode = nii_saveCrop(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx]);														// n.b. must be run AFTER nii_setOrtho()!
+	if ((opts.isRotate3DAcq) && (opts.isCrop) && (dcmList[indx0].is3DAcq) && (!dcmList[indx0].isEPI) && (hdr0.dim[3] > 1) && (hdr0.dim[0] < 4)) { // for T1 scan: && (dcmList[indx0].TE < 25)
+#ifdef USING_R
+		returnCode = nii_saveCrop(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx]); // n.b. must be run AFTER nii_setOrtho()!
+#else
+		// issue1078: _Crop is an extra image next to the uncropped one saved above. When cropping does not
+		// apply (e.g. fewer than 128 slices) nii_saveCrop() fails, which must not fail the series or remove its sidecar.
+		nii_saveCrop(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx]); // n.b. must be run AFTER nii_setOrtho()!
+#endif
+	}
 #ifdef USING_R
 	// Note that for R, only one image should be created per series
 	// Hence this extra test
