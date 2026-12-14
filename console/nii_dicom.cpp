@@ -950,6 +950,7 @@ struct TDICOMdata clear_dicom_data() {
 	d.is3DAcq = false;				  // e.g. MP-RAGE, SPACE, TFE
 	d.is2DAcq = false;				  //
 	d.isDerived = false;			  // 0008,0008 = DERIVED,CSAPARALLEL,POSDISP
+	d.isGSP = false;				  // 0008,0008 contains GSP
 	d.isNoRF = false;				  // 0021,1175 Siemens NOISE: RF-off volume, BIDS _noRF
 	d.isSegamiOasis = false;		  // these images do not store spatial coordinates
 	d.isBVecWorldCoordinates = false; // bvecs can be in image space (GE) or world coordinates (Siemens)
@@ -2385,6 +2386,16 @@ int isSameFloatGE(float a, float b) {
 	// return (a == b); //naive approach does not have any tolerance for rounding errors
 	return (fabs(a - b) <= 0.0001);
 }
+
+bool skipGSPImage(struct TDICOMdata *d, int isVerbose) {
+	// exclude images whose ImageType (0008,0008) contains "GSP" from conversion
+	if ((!d->isValid) || (!d->isGSP))
+		return false;
+	if (isVerbose > 0)
+		printMessage("Skipping GSP image: ImageType %s\n", d->imageType);
+	d->isValid = false;
+	return true;
+} // skipGSPImage()
 
 struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dti4D, bool isReadPhase) {
 	struct TDICOMdata d = clear_dicom_data();
@@ -6459,6 +6470,8 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			}
 			if ((slen > 6) && (strstr(d.imageType, "DERIVED") != NULL))
 				d.isDerived = true;
+			if (strstr(d.imageType, "GSP") != NULL)
+				d.isGSP = true;
 			// if((slen > 4) && (strstr(typestr, "DIS2D") != NULL) )
 			//	d.isNonImage = true;
 			// not mutually exclusive: possible for Philips enhanced DICOM to store BOTH magnitude and phase in the same image

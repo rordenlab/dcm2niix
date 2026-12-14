@@ -15117,6 +15117,8 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 			continue;
 		}
 		dcmList[i] = readDICOMx(nameList.str[i], &prefs, dti4D); // ignore compile warning - memory only freed on first of 2 passes
+		if (!opts->isRenameNotConvert)
+			skipGSPImage(&dcmList[i], opts->isVerbose);
 		if (dcmList[i].compressionScheme == kCompressJP2K)
 			isAnyJP2K = true;
 		// dcmList[i] = readDICOMv(nameList.str[i], opts->isVerbose, opts->compressFlag, dti4D); //ignore compile warning - memory only freed on first of 2 passes
