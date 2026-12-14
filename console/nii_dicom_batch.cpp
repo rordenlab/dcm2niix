@@ -2210,6 +2210,7 @@ tse3d: T2*/
 		json_Bool(fp, "\t\"Quadruped\": %s,\n", true);				   // BIDS suggests 0018,9020 but Siemens V-series do not populate this, alternatives are CSA or (0018,0021) CS [SK\MTC\SP]
 	json_Str(fp, "\t\"BodyPart\": \"%s\",\n", d.bodyPartExamined);	   // renamed to match BIDS https://bids-specification.readthedocs.io/en/stable/modality-specific-files/positron-emission-tomography.html
 	json_Str(fp, "\t\"PatientPosition\": \"%s\",\n", d.patientOrient); // 0018,5100 = PatientPosition in DICOM
+	json_Str(fp, "\t\"ContrastBolusIngredient\": \"%s\",\n", d.contrastBolusIngredient);
 	json_Str(fp, "\t\"ProcedureStepDescription\": \"%s\",\n", d.procedureStepDescription);
 	json_Str(fp, "\t\"SoftwareVersions\": \"%s\",\n", d.softwareVersions);
 	// json_Str(fp, "\t\"MRAcquisitionType\": \"%s\",\n", d.mrAcquisitionType);
@@ -15368,6 +15369,37 @@ int searchDirForDICOM(char *path, struct TSearchList *nameList, int maxDepth, in
 	return ret;
 } // searchDirForDICOM()
 
+int removeGSPDuplicates(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata dcmList[]) {
+	// Siemens can add a copy of one slice as a graphic slice positioning (GSP) image (PR 1074).
+	// Keep it if it may be the sole copy of its slice or match another volume, see docs/PARSER_GOTCHAS.md
+	int iGSP = -1, nGSP = 0;
+	for (int i = 0; i < nConvert; i++)
+		if (bidsFindTokenBdy(dcmList[dcmSort[i].indx].imageType, "GSP")) {
+			iGSP = i;
+			nGSP++;
+		}
+	if ((nGSP != 1) || (nConvert < 3))
+		return nConvert;
+	bool isDuplicate = false;
+	// ponytail: O(n^2), but only with a lone GSP image: <1 ms for 1000 images
+	for (int i = 1; i < nConvert; i++)
+		for (int j = 0; j < i; j++) {
+			const float *a = dcmList[dcmSort[i].indx].patientPosition, *b = dcmList[dcmSort[j].indx].patientPosition;
+			if ((fabs(a[1] - b[1]) < 0.01) && (fabs(a[2] - b[2]) < 0.01) && (fabs(a[3] - b[3]) < 0.01)) { // false if NaN
+				if ((i != iGSP) && (j != iGSP))
+					return nConvert; // multiple volumes
+				isDuplicate = true;
+			}
+		}
+	if (!isDuplicate)
+		return nConvert;
+	nConvert--;
+	for (int i = iGSP; i < nConvert; i++)
+		dcmSort[i] = dcmSort[i + 1];
+	printMessage("Graphic slice position (GSP) image duplicates an acquired slice. Removed.\n");
+	return nConvert;
+} // removeGSPDuplicates()
+
 int removeDuplicates(int nConvert, struct TDCMsort dcmSort[]) {
 	// done AFTER sorting, so duplicates will be sequential
 	if (nConvert < 2)
@@ -15985,6 +16017,7 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 				else
 					// nConvert = removeDuplicatesVerbose(nConvert, dcmSort, &nameList);
 					nConvert = removeDuplicates(nConvert, dcmSort);
+				nConvert = removeGSPDuplicates(nConvert, dcmSort, dcmList);
 				int ret = saveDcm2Nii(nConvert, dcmSort, dcmList, &nameList, *opts, dti4D);
 				if (ret == EXIT_SUCCESS)
 					nConvertTotal += nConvert;
@@ -16084,6 +16117,7 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 			nConvert = removeDuplicatesVerbose(nConvert, dcmSort, &nameList);
 		else
 			nConvert = removeDuplicates(nConvert, dcmSort);
+		nConvert = removeGSPDuplicates(nConvert, dcmSort, dcmList);
 		int ret = saveDcm2Nii(nConvert, dcmSort, dcmList, &nameList, *opts, dti4D);
 		if (ret == EXIT_SUCCESS)
 			nConvertTotal += nConvert;

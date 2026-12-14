@@ -1122,6 +1122,7 @@ struct TDICOMdata clear_dicom_data() {
 	d.isHasMagnitude = false;
 	d.dixonType = kDIXON_NONE;
 	d.pmLabel[0] = 0;
+	d.contrastBolusIngredient[0] = 0;
 	// d.maxGradDynVol = -1; //PAR/REC only
 	d.sliceOrient = kSliceOrientUnknown;
 	d.dateTime = (double)19770703150928.0;
@@ -5804,6 +5805,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 #define kDeviceSerialNumber 0x0018 + (0x1000 << 16)	   // LO
 #define kSoftwareVersions 0x0018 + (0x1020 << 16)	   // LO
 #define kProtocolName 0x0018 + (0x1030 << 16)
+#define kContrastBolusIngredient 0x0018 + (0x1048 << 16)	  // CS
 #define kTriggerTime 0x0018 + (0x1060 << 16)				  // DS
 #define kRadiopharmaceuticalStartTime 0x0018 + (0x1072 << 16) // TM, within (0054,0016) RadiopharmaceuticalInformationSequence
 #define kRadionuclideTotalDose 0x0018 + (0x1074 << 16)
@@ -7504,6 +7506,20 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		}
 		case kProtocolName: {
 			dcmStr(lLength, &buffer[lPos], d.protocolName);
+			break;
+		}
+		case kContrastBolusIngredient: { // issue 1077: keep only values BIDS permits
+			if (sqDepth != 0)
+				break; // describes a referenced image
+			static const char *const kIngredients[] = {"IODINE", "GADOLINIUM", "CARBON DIOXIDE", "BARIUM", "XENON", "UNKNOWN", "NONE"};
+			char ingredient[kDICOMStr] = "";
+			dcmStr(lLength, &buffer[lPos], ingredient);
+			char *start = ingredient + strspn(ingredient, " "); // CS padding is not significant
+			for (size_t n = strlen(start); (n > 0) && (start[n - 1] == ' '); n--)
+				start[n - 1] = '\0';
+			for (size_t i = 0; i < sizeof(kIngredients) / sizeof(kIngredients[0]); i++)
+				if (strcmp(start, kIngredients[i]) == 0)
+					strcpy(d.contrastBolusIngredient, kIngredients[i]);
 			break;
 		}
 		case kPatientOrient:
