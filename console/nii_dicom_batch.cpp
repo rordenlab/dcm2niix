@@ -8307,15 +8307,16 @@ void set_slice_spacing_preserve_orientation(struct nifti_1_header *hdr, float dz
 
 int nii_saveNII3Deq(char *niiFilename, struct nifti_1_header hdr, unsigned char *im, struct TDCMopts opts, struct TDICOMdata d, float *sliceMMarray) {
 	// convert image with unequal slice distances to equal slice distances
+	// returns kEXIT_NOMINAL if not applicable, EXIT_FAILURE if unable to write
 	// sliceMMarray = 0.0 3.0 6.0 12.0 22.0 <- ascending distance from first slice
 	if (opts.isOnlyBIDS)
 		return EXIT_SUCCESS;
 	int nVox2D = hdr.dim[1] * hdr.dim[2];
 	if ((nVox2D < 1) || (hdr.dim[0] != 3) || (hdr.dim[3] < 3))
-		return EXIT_FAILURE;
+		return kEXIT_NOMINAL;
 	if ((hdr.datatype != DT_FLOAT32) && (hdr.datatype != DT_UINT8) && (hdr.datatype != DT_RGB24) && (hdr.datatype != DT_INT16)) {
 		printMessage("Only able to make equidistant slices from 8,16,24-bit integer or 32-bit float image data.");
-		return EXIT_FAILURE;
+		return kEXIT_NOMINAL;
 	}
 	float mn = sliceMMarray[1] - sliceMMarray[0];
 	int inSlices = hdr.dim[3];
@@ -8331,13 +8332,13 @@ int nii_saveNII3Deq(char *niiFilename, struct nifti_1_header hdr, unsigned char 
 			printMessage(" %g", sliceMMarray[i - 1]);
 		printMessage("]\n");
 		printMessage(" Recompiling with '-DmyInstanceNumberOrderIsNotSpatial' might help.\n");
-		return EXIT_FAILURE;
+		return kEXIT_NOMINAL;
 	}
 	int outSlices = (int)ceil(sliceMMarray[inSlices - 1] / mn) + 1;
 	if (outSlices > 2 * inSlices)
 		outSlices = 2 * inSlices;
 	if (outSlices < 3)
-		return EXIT_FAILURE;
+		return kEXIT_NOMINAL;
 	mn = sliceMMarray[inSlices - 1] / (outSlices - 1);
 	float *in32 = (float *)im;
 	short *in16 = (short *)im;
@@ -8417,9 +8418,9 @@ int nii_saveNII3Deq(char *niiFilename, struct nifti_1_header hdr, unsigned char 
 	char niiFilenameEq[2048] = {""};
 	strcat(niiFilenameEq, niiFilename);
 	strcat(niiFilenameEq, "_Eq");
-	nii_saveNII3D(niiFilenameEq, hdrX, out8, opts, d);
+	const int returnCode = nii_saveNII3D(niiFilenameEq, hdrX, out8, opts, d);
 	free(out8);
-	return EXIT_SUCCESS;
+	return returnCode;
 } // nii_saveNII3Deq()
 
 float PhilipsPreciseVal(float lPV, float lRS, float lRI, float lSS) {
@@ -8496,14 +8497,15 @@ void smooth1D(int num, double *im) {
 
 int nii_saveCrop(char *niiFilename, struct nifti_1_header hdr, unsigned char *im, struct TDCMopts opts, struct TDICOMdata d) {
 	// remove excess neck slices - assumes output of nii_setOrtho()
+	// returns kEXIT_NOMINAL if not applicable, EXIT_FAILURE if unable to write
 	if (opts.isOnlyBIDS)
 		return EXIT_SUCCESS;
 	int nVox2D = hdr.dim[1] * hdr.dim[2];
 	if ((nVox2D < 1) || (fabs(hdr.pixdim[3]) < 0.001) || (hdr.dim[0] != 3) || (hdr.dim[3] < 128))
-		return EXIT_FAILURE;
+		return kEXIT_NOMINAL;
 	if ((hdr.datatype != DT_INT16) && (hdr.datatype != DT_UINT16)) {
 		printMessage("Only able to crop 16-bit volumes.");
-		return EXIT_FAILURE;
+		return kEXIT_NOMINAL;
 	}
 	short *im16 = (short *)im;
 	unsigned short *imu16 = (unsigned short *)im;
@@ -8527,7 +8529,7 @@ int nii_saveCrop(char *niiFilename, struct nifti_1_header hdr, unsigned char *im
 	}
 	if (maxSliceVal <= 0) {
 		free(sliceSums);
-		return EXIT_FAILURE;
+		return kEXIT_NOMINAL;
 	}
 	smooth1D(slices, sliceSums);
 	for (int i = 0; i < slices; i++)
@@ -8539,7 +8541,7 @@ int nii_saveCrop(char *niiFilename, struct nifti_1_header hdr, unsigned char *im
 			break;
 	if (dorsalCrop <= 1) {
 		free(sliceSums);
-		return EXIT_FAILURE;
+		return kEXIT_NOMINAL;
 	}
 	const double kMaxDVmm = 169.0;
 	ventralCrop = dorsalCrop - round(kMaxDVmm / hdr.pixdim[3]);
@@ -12908,6 +12910,9 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		} else
 			printMessage("Tilt correction skipped\n");
 	}
+	// issue 1078: the original image keeps its sidecar when a derived copy (_Eq, _Crop) is not applicable
+	int eqCode = kEXIT_NOMINAL;
+	int cropCode = kEXIT_NOMINAL;
 	if ((sliceMMarray != NULL) && (!isSetOrtho)) {
 		if (dcmList[indx0].isResampled) {
 			printMessage("Slice thickness correction skipped: 0008,2111 reports RESAMPLED\n");
@@ -12916,15 +12921,17 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		} else if (!opts.isEquidistantCorrect)
 			printMessage("Slice thickness correction skipped\n");
 		else
-			returnCode = nii_saveNII3Deq(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx], sliceMMarray);
+			eqCode = nii_saveNII3Deq(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx], sliceMMarray);
 		free(sliceMMarray);
 	}
 	// 3D-EPI vs 3D SPACE/MPRAGE/ETC
 	if ((opts.isRotate3DAcq) && (opts.isCrop) && (dcmList[indx0].is3DAcq) && (!dcmList[indx0].isEPI) && (hdr0.dim[3] > 1) && (hdr0.dim[0] < 4)) // for T1 scan: && (dcmList[indx0].TE < 25)
-		returnCode = nii_saveCrop(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx]);														// n.b. must be run AFTER nii_setOrtho()!
+		cropCode = nii_saveCrop(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx]);														// n.b. must be run AFTER nii_setOrtho()!
 #ifdef USING_R
 	// Note that for R, only one image should be created per series
 	// Hence this extra test
+	if ((eqCode == EXIT_SUCCESS) || (cropCode == EXIT_SUCCESS))
+		returnCode = EXIT_SUCCESS;
 	if (returnCode != EXIT_SUCCESS)
 		returnCode = nii_saveNII(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx]);
 #endif
@@ -12952,6 +12959,10 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		else
 			removeBIDSSidecar(bidsPathoutname);
 	}
+#ifndef USING_R // R saves the original when a derived copy fails
+	if ((eqCode == EXIT_FAILURE) || (cropCode == EXIT_FAILURE))
+		returnCode = EXIT_FAILURE;
+#endif
 	if (dcmList[dcmSort[0].indx].xyzDim[0] > 1)
 		returnCode = kEXIT_INCOMPLETE_VOLUMES_FOUND; // issue515
 	return returnCode;								 // EXIT_SUCCESS;

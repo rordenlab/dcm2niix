@@ -40,6 +40,7 @@ Multi-delay pCASL (Siemens XA `tgse_pcasl_loft`, LOFT/Danny Wang) → BIDS ASL. 
 - CT with unequal slice spacing (one classic 3D stack): the sidecar adds `SlicePositions`, each NIfTI slice's distance (mm, along the bed) from slice 0 in NIfTI slice order; absent when spacing is equal. The raw image's slice step is the minimax step (see docs/PARSER_GOTCHAS.md).
 - Gantry-tilt CT: the raw (non-`_Tilt`) sform places every slice at its ImagePositionPatient, and `pixdim[3]` is the voxel thickness (pixdim x*y*z = voxel volume; an Enhanced CT without SpacingBetweenSlices previously stored the bed step).
 - `--interpolated n` skips the resampled `_Tilt` and `_Eq` outputs.
+- The sidecar describes the original image: it is kept when `_Eq`/`_Crop` is not applicable (not an error) or fails to write (nonzero exit status), and removed only when the original fails (issue 1078). `_Eq`/`_Crop` copies get no sidecar of their own.
 - Overlay planes (60xx) of a 4D stack (e.g. a two-frame surview) write `_ROI<n>` with one volume per frame; it was an empty 3D plane.
 - `ContrastBolusIngredient` (0018,1048) is written for any modality, from the first image of each output, if it is a single value BIDS permits (issue 1077). Nested copies are ignored (they can describe a referenced image). Not read: `ContrastBolusIngredientCodeSequence` (0018,9338, enhanced DICOM) and free-text `ContrastBolusAgent` (0018,0010, not a BIDS field).
 - A Siemens graphic slice position (GSP) image that duplicates an acquired slice of a single 3D volume is dropped (PR 1074, see `docs/PARSER_GOTCHAS.md`).
