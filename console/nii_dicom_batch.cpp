@@ -15117,7 +15117,7 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 			continue;
 		}
 		dcmList[i] = readDICOMx(nameList.str[i], &prefs, dti4D); // ignore compile warning - memory only freed on first of 2 passes
-		if (!opts->isRenameNotConvert)
+		if ((opts->isSkipGSP) && (!opts->isRenameNotConvert))
 			skipGSPImage(&dcmList[i], opts->isVerbose);
 		if (dcmList[i].compressionScheme == kCompressJP2K)
 			isAnyJP2K = true;
@@ -15727,6 +15727,7 @@ void setDefaultOpts(struct TDCMopts *opts, const char *argv[]) { // either "setD
 	opts->isForceStackDCE = true;
 	opts->isIgnoreSeriesInstanceUID = false;
 	opts->isIgnoreDerivedAnd2D = false;
+	opts->isSkipGSP = false;
 	opts->isForceOnsetTimes = true;
 	opts->isPhilipsFloatNotDisplayScaling = true;
 	opts->isIgnoreIntensityScaling = false;
