@@ -7920,19 +7920,19 @@ int siemensCtKludge(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 
 void adjustOriginForNegativeTilt(struct nifti_1_header *hdr, float shiftPxY) {
 	if (hdr->sform_code > 0) {
-		// Adjust the srow_* offsets using srow_y
-		hdr->srow_x[3] -= shiftPxY * hdr->srow_y[0];
+		// Adjust the srow_* offsets along the row axis (column 1 of the sform)
+		hdr->srow_x[3] -= shiftPxY * hdr->srow_x[1];
 		hdr->srow_y[3] -= shiftPxY * hdr->srow_y[1];
-		hdr->srow_z[3] -= shiftPxY * hdr->srow_y[2];
+		hdr->srow_z[3] -= shiftPxY * hdr->srow_z[1];
 	}
 	if (hdr->qform_code > 0) {
 		// Adjust the quaternion offsets using quatern_* and pixdim
 		mat44 mat = nifti_quatern_to_mat44(hdr->quatern_b, hdr->quatern_c, hdr->quatern_d,
 										   hdr->qoffset_x, hdr->qoffset_y, hdr->qoffset_z,
 										   hdr->pixdim[1], hdr->pixdim[2], hdr->pixdim[3], hdr->pixdim[0]);
-		hdr->qoffset_x -= shiftPxY * mat.m[1][0];
+		hdr->qoffset_x -= shiftPxY * mat.m[0][1];
 		hdr->qoffset_y -= shiftPxY * mat.m[1][1];
-		hdr->qoffset_z -= shiftPxY * mat.m[1][2];
+		hdr->qoffset_z -= shiftPxY * mat.m[2][1];
 	}
 }
 
