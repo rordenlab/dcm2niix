@@ -1186,6 +1186,8 @@ struct TDICOMdata clear_dicom_data() {
 	d.compressedSensingFactor = 0.0;
 	d.isDeepLearning = false;
 	d.isYBRfull = false;
+	d.isYBR422 = false;
+	d.isWaterReferenced = false;
 	strcpy(d.deepLearningText, "");
 	strcpy(d.transferSyntax, ""); // headerless files never set it
 	// d.patientPositionNumPhilips = 0;
@@ -3865,6 +3867,43 @@ unsigned char *nii_loadImgCore(char *imgname, struct nifti_1_header hdr, int bit
 	return bImg;
 } // nii_loadImgCore()
 
+// Native YBR_FULL_422 stores each horizontal pixel pair as Y0 Y1 Cb Cr (PS3.3 C.7.6.3.1.2): expand to interleaved full-resolution YCbCr
+static unsigned char *nii_loadImgYBR422(char *imgname, struct nifti_1_header hdr, int imageStart) {
+	if (hdr.dim[1] % 2) {
+		printError("YBR_FULL_422 requires an even number of columns: %s\n", imgname);
+		return NULL;
+	}
+	struct nifti_1_header packed = hdr; // 2 bytes per pixel
+	packed.datatype = DT_UINT16;
+	packed.bitpix = 16;
+	unsigned char *src = nii_loadImgCore(imgname, packed, 8, imageStart);
+	if (src == NULL)
+		return NULL;
+	size_t nPairs = nii_ImgBytes(packed) / 4;
+	if ((uint64_t)nPairs * 6 > INT_MAX) { // nii_rgb2planar uses int offsets
+		printError("YBR_FULL_422 image too large: %s\n", imgname);
+		free(src);
+		return NULL;
+	}
+	unsigned char *dst = (unsigned char *)malloc(nPairs * 6);
+	if (dst == NULL) {
+		free(src);
+		return NULL;
+	}
+	for (size_t i = 0; i < nPairs; i++) {
+		const unsigned char *s = src + 4 * i;
+		unsigned char *d = dst + 6 * i;
+		d[0] = s[0];
+		d[1] = s[2];
+		d[2] = s[3];
+		d[3] = s[1];
+		d[4] = s[2];
+		d[5] = s[3];
+	}
+	free(src);
+	return dst;
+}
+
 bool isEncapsulatedNative(const char *transferSyntax) {
 #ifndef myDisableZLib
 	if (strcmp(transferSyntax, "1.2.840.10008.1.2.8.1") == 0) // Deflated Image Frame Compression
@@ -5084,6 +5123,8 @@ unsigned char *nii_loadImgXLCore(char *imgname, struct nifti_1_header *hdr, stru
 		img = nii_loadImgRLE(imgname, *hdr, dcm);
 		if (hdr->datatype == DT_RGB24)			 // convert to planar
 			img = nii_rgb2planar(img, hdr, false); // RLE decode always interleaves samples, whatever PlanarConfiguration says
+		if (dcm.isYBRfull)
+			img = nii_ybr2rgb(img, hdr);
 	} else if (dcm.compressionScheme == kCompressC3) {
 		img = nii_loadImgJPEGC3(imgname, *hdr, dcm, isVerbose, hdr->datatype);
 		if (dcm.isYBRfull)
@@ -5108,6 +5149,8 @@ unsigned char *nii_loadImgXLCore(char *imgname, struct nifti_1_header *hdr, stru
 		return NULL;
 	} else if (isEncapsulatedNative(dcm.transferSyntax))
 		img = nii_loadImgEncapsulatedNative(imgname, *hdr, dcm);
+	else if (dcm.isYBR422 && (hdr->datatype == DT_RGB24))
+		img = nii_loadImgYBR422(imgname, *hdr, dcm.imageStart);
 	else
 		img = nii_loadImgCore(imgname, *hdr, dcm.bitsAllocated, dcm.imageStart);
 	if (img == NULL)
@@ -5115,7 +5158,7 @@ unsigned char *nii_loadImgXLCore(char *imgname, struct nifti_1_header *hdr, stru
 	if ((dcm.compressionScheme == kCompressNone) && (dcm.isLittleEndian != littleEndianPlatform()) && (hdr->bitpix > 8))
 		img = nii_byteswap(img, hdr);
 	if ((dcm.compressionScheme == kCompressNone) && (hdr->datatype == DT_RGB24)) {
-		img = nii_rgb2planar(img, hdr, dcm.isPlanarRGB); // do this BEFORE Y-Flip, or RGB order can be flipped
+		img = nii_rgb2planar(img, hdr, dcm.isPlanarRGB && !(dcm.isYBR422 && !isEncapsulatedNative(dcm.transferSyntax))); // do this BEFORE Y-Flip, or RGB order can be flipped; nii_loadImgYBR422 output is interleaved
 		if (dcm.isYBRfull)
 			img = nii_ybr2rgb(img, hdr);
 	}
@@ -5876,6 +5919,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 #define kNumberOfKSpaceTrajectories 0x0018 + uint32_t(0x9093 << 16)			 // US
 #define kMRSpectroscopyAcquisitionType 0x0018 + uint32_t(0x9200 << 16)		 // CS NONE|SINGLE_VOXEL|ROW|PLANE|VOLUME
 #define kSpectralWidth 0x0018 + uint32_t(0x9052 << 16)						 // FD Hz
+#define kWaterReferencedPhaseCorrection 0x0018 + uint32_t(0x9199 << 16) // CS
 #define kResonantNucleus 0x0018 + uint32_t(0x9100 << 16)					 // CS "1H" etc.
 #define kSpectroscopyAcquisitionDataColumns 0x0028 + uint32_t(0x9002 << 16)	 // UL N complex points per FID
 #define kDiffusionDirectionality 0x0018 + uint32_t(0x9075 << 16)			 // NONE, ISOTROPIC, or DIRECTIONAL
@@ -6181,7 +6225,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	// int numFirstPatientPosition = 0;
 	int nDimIndxVal = -1; // tracks Philips kDimensionIndexValues
 	bool isParametricMap = false;
-	bool isRTDose = false, isBreastTomo = false, isDVHSeen = false, isXYSpacingPartial = false;
+	bool isRTDose = false, isBreastTomo = false, isDVHSeen = false, isXYSpacingPartial = false, isPhilips3DUS = false;
 	float doseScale = NAN, doseStep = NAN;
 	int nPMChannel = 0; // -1: unusable
 	int pmFrame = 0;
@@ -6267,6 +6311,9 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	int segFrameDepth = -1;				// depth of PerFrameFunctionalGroupsSequence items; seg->nFrame counts them
 	int segIdDepth = -1;				// depth of the functional group's SegmentIdentificationSequence item
 	int sqDepthIcon = -1;
+	// Private SQs can nest a whole pixel module that is not the image (GE US preview 6003,1010 and movie 7fe1,1001; PixelMed WSI levels 7fdf,1001)
+	int sqDepthPrivate = -1; // item depth of the SQ: the latch ends at the first tag back at this depth that is not an item or delimiter
+	bool isPrivateEncapsulated = false;
 	bool isSwitchToImplicitVR = false;
 	bool isSwitchToBigEndian = false;
 	bool isAtFirstPatientPosition = false; // for 3d and 4d files: flag is true for slices at same position as first slice
@@ -6379,6 +6426,12 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 				sqDepthIcon = -1;
 				isIconImageSequence = false;
 			}
+		}
+		if (sqDepthPrivate >= 0) {
+			if (groupElement == kSequenceDelimitationItemTag)
+				isPrivateEncapsulated = false;
+			else if ((sqDepth <= sqDepthPrivate) && (groupElement != kItemTag) && (groupElement != kItemDelimitationTag))
+				sqDepthPrivate = -1;
 		}
 		if (unNest) {
 			if ((groupElement != kItemTag) && (sqDepth <= sqDepth04000561)) {
@@ -6681,6 +6734,10 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		if ((lLength == 0xFFFFFFFF) && (vr[0] == 'O') && (vr[1] == 'B') && (isIconImageSequence)) {
 			lLength = 0; // encapuslated data of unspecified length
 		} // issue713
+		if ((lLength == 0xFFFFFFFF) && (sqDepthPrivate >= 0) && (groupElement == kImageStart)) {
+			lLength = 0; // nested encapsulated pixels: its items are skipped below
+			isPrivateEncapsulated = true;
+		}
 		if (lLength == 0xFFFFFFFF) {
 			lLength = 8; // SQ (Sequences) use 0xFFFFFFFF [4294967295] to denote unknown length
 						 // 09032018 - do not count these as SQs: Horos does not count even groups
@@ -6693,8 +6750,12 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		}
 		if ((groupElement == kItemTag) && (vr[0] == 'O') && (vr[1] == 'B') && (isIconImageSequence))
 			lLength += itemTagLength; // issue713
+		if ((groupElement == kItemTag) && isPrivateEncapsulated)
+			lLength += itemTagLength;
+		if ((sqDepthPrivate < 0) && d.isExplicitVR && ((groupElement & 1) == 1) && (vr[0] == 'S') && (vr[1] == 'Q'))
+			sqDepthPrivate = sqDepth;
 		// printf("issue713::%c%c %04x,%04x %d@%lu\n", vr[0], vr[1], groupElement & 65535, groupElement >> 16, lLength, lPos);
-		if ((groupElement == kItemTag) && (isEncapsulatedData)) { // use this to find image fragment for compressed datasets, e.g. JPEG transfer syntax
+		if ((groupElement == kItemTag) && (isEncapsulatedData) && (sqDepthPrivate < 0)) { // use this to find image fragment for compressed datasets, e.g. JPEG transfer syntax
 			lLength = dcmInt(4, &buffer[lPos], d.isLittleEndian);
 			lPos = lPos + 4;
 			// https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.html
@@ -6731,6 +6792,12 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			groupElement = kUnused; // ignore Original Attributes
 		if ((isIconImageSequence) && ((groupElement & 0x0028) == 0x0028))
 			groupElement = kUnused; // ignore icon dimensions
+		if (sqDepthPrivate >= 0) {
+			uint32_t group = groupElement & 0xFFFF;
+			uint32_t element = groupElement >> 16;
+			if (((group == 0x0028) && ((element <= 0x0011) || ((element >= 0x0100) && (element <= 0x0103)))) || (group == 0x7FE0))
+				groupElement = kUnused;
+		}
 		// A value running past the loaded header window: reload the window at it when it
 		// lies inside the file, so its handler reads in bounds. A value still longer than
 		// the window may only be located (physio log, spectroscopy data); no other handler
@@ -6906,6 +6973,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			dcmStr(lLength, &buffer[lPos], mediaUID);
 			isRTDose = strcmp(mediaUID, "1.2.840.10008.5.1.4.1.1.481.2") == 0;
 			isBreastTomo = strcmp(mediaUID, "1.2.840.10008.5.1.4.1.1.13.1.3") == 0;
+			isPhilips3DUS = strcmp(mediaUID, "1.2.840.113543.6.6.1.3.10002") == 0;
 			d.isRadiograph = projectionSOP(mediaUID) == 2;
 			d.isProjection = projectionSOP(mediaUID) > 0;
 			if (groupElement == (kSOPClassUID))
@@ -7025,6 +7093,9 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 					printWarning("Missing transfer syntax: assuming default (1.2.840.10008.1.2)\n");
 				else if (strncmp(transferSyntax, "1.2.840.10008.1.2.4.10", 22) == 0) { // .100 to .108: MPEG2, H.264, HEVC
 					printWarning("DICOM video is not converted (transfer syntax '%s'): %s\n", transferSyntax, fname);
+					d.imageStart = 1; // abort as invalid (imageStart MUST be >128)
+				} else if (strcmp(transferSyntax, "1.2.840.113619.5.2") == 0) {
+					printWarning("Unsupported GE private transfer syntax '%s' (Implicit VR Big Endian DLX): convert with `gdcmconv --raw` first: %s\n", transferSyntax, fname);
 					d.imageStart = 1; // abort as invalid (imageStart MUST be >128)
 				} else {
 					printWarning("Unsupported transfer syntax '%s' (see www.nitrc.org/plugins/mwiki/index.php/dcm2nii:MainPage)\n", transferSyntax);
@@ -7666,6 +7737,12 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		case kSpectralWidth: // (0018,9052) FD — MRS spectral width (Hz)
 			d.spectralWidth = dcmFloatDouble(lLength, &buffer[lPos], d.isLittleEndian);
 			break;
+		case kWaterReferencedPhaseCorrection: {
+			char ref[kDICOMStr] = "";
+			dcmStr(lLength, &buffer[lPos], ref);
+			d.isWaterReferenced = (strncmp(ref + strspn(ref, " "), "YES", 3) == 0); // CS spaces are not significant
+			break;
+		}
 		case kResonantNucleus: // (0018,9100) CS — e.g. "1H"
 			dcmStr(lLength, &buffer[lPos], d.resonantNucleus);
 			break;
@@ -8066,8 +8143,10 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			dcmStr(lLength, &buffer[lPos], interp);
 			if (strcmp(interp, "PALETTE COLOR") == 0)
 				isPaletteColor = true;
-			if (strncmp(interp, "YBR_FULL", 8) == 0)
+			const char *code = interp + strspn(interp, " "); // CS spaces are not significant
+			if (strncmp(code, "YBR_FULL", 8) == 0)
 				d.isYBRfull = true;
+			d.isYBR422 = (strncmp(code, "YBR_FULL_422", 12) == 0);
 			// printf("interp '%s' %d\n", interp, d.isYBRfull);
 			break;
 		}
@@ -9774,6 +9853,8 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			}
 			if ((d.compressionScheme == kCompressNone) && (!isIconImageSequence)) // do not exit for proprietary thumbnails
 				d.imageStart = (int)lPos + (int)lFileOffset;
+			if (d.isYBR422 && (d.compressionScheme == kCompressNone) && ((uint64_t)lLength >= 3ull * d.xyzDim[1] * d.xyzDim[2] * (numberOfFrames > 1 ? numberOfFrames : 1)))
+				d.isYBR422 = false; // decompressors often keep the label on full 4:4:4 output
 			// geiisBug = false;
 			// http://www.dclunie.com/medical-image-faq/html/part6.html
 			// unlike raw data, Encapsulated data is stored as Fragments contained in Items that are the Value field of Pixel Data
@@ -10810,6 +10891,11 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	}
 	if (iskXYSpacingVaries) {
 		d.isValid = false;
+	}
+	if (isPhilips3DUS) { // the pixel data that follows the declared frames is an undocumented 3D volume
+		printWarning("Philips private 3D ultrasound (SOP 1.2.840.113543.6.6.1.3.10002) is not converted: %s\n", fname);
+		d.isValid = false;
+		d.imageStart = 1; // -s y ignores isValid
 	}
 #ifndef SHRT_MAX
 #define SHRT_MAX 32767

@@ -5763,7 +5763,8 @@ int nii_createFilename(struct TDICOMdata dcm, char *niiFilename, struct TDCMopts
 	}
 	if ((niiExists(pathoutname)) && (opts.nameConflictBehavior == kNAME_CONFLICT_OVERWRITE)) {
 		printWarning("Overwriting existing file with the name %s\n", pathoutname);
-		niiDelete(pathoutname);
+		if (!opts.isOnlyBIDS) // -b o writes no image, so must not delete one
+			niiDelete(pathoutname);
 		strcpy(niiFilename, pathoutname);
 		return EXIT_SUCCESS;
 	}
@@ -11831,7 +11832,8 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 			struct TDICOMdata dPhysio = dcmList[pIdx];
 			dPhysio.isRawDataStorage = false;
 			char baseName[PATH_MAX] = {""};
-			nii_createFilename(dPhysio, baseName, opts);
+			if ((nii_createFilename(dPhysio, baseName, opts) == EXIT_FAILURE) || (strlen(baseName) < 1))
+				return EXIT_FAILURE; // an empty stem would write into the working directory
 			if (dcmList[pIdx].isXAPhysio)
 				return xaPhysioConvert(dcmList[pIdx], nameList->str[pIdx], baseName, opts);
 			return cmrrPhysioConvert(dcmList[pIdx], nameList->str[pIdx], baseName, opts);
@@ -13243,6 +13245,39 @@ static void mrsSaveBIDS(char pathoutname[], const struct TDICOMdata *d, const st
 	free(dti4D);
 }
 
+// Water-reference companion name: the last `tag` in the file name (never a folder) becomes "_mrsref", else "_mrsref" is appended.
+// Applies the -w policy as nii_createFilename does for the main name (conflicts are with images, so pairs stay matched under -b o, which never deletes one). false: write no companion.
+static bool mrsRefPath(const char *path, const char *tag, char *out, size_t n, struct TDCMopts opts) {
+	const char *name = strrchr(path, kPathSeparator);
+	name = (name != NULL) ? name + 1 : path;
+	const char *last = NULL;
+	for (const char *hit = strstr(name, tag); hit != NULL; hit = strstr(hit + 1, tag))
+		last = hit;
+	int len = (last != NULL) ? snprintf(out, n, "%.*s_mrsref%s", (int)(last - path), path, last + strlen(tag)) : snprintf(out, n, "%s_mrsref", path);
+	if ((len < 0) || (len + 1 >= (int)n)) {
+		printWarning("MRS: _mrsref path overflows buffer; dropping companion\n");
+		return false;
+	}
+	if (!niiExists(out))
+		return true;
+	if (opts.nameConflictBehavior == kNAME_CONFLICT_OVERWRITE) {
+		printWarning("Overwriting existing file with the name %s\n", out);
+		if (!opts.isOnlyBIDS)
+			niiDelete(out);
+		return true;
+	}
+	if (opts.nameConflictBehavior == kNAME_CONFLICT_ADD_SUFFIX) {
+		for (char c = 'a'; c <= 'z'; c++) {
+			out[len] = c;
+			out[len + 1] = '\0';
+			if (!niiExists(out))
+				return true;
+		}
+	}
+	printWarning("Skipping existing file named %s\n", out);
+	return false;
+}
+
 static int saveDcm2NiiMRS(int nConvert, struct TDCMsort dcmSort[],
 						  struct TDICOMdata dcmList[],
 						  struct TSearchList *nameList,
@@ -13873,47 +13908,14 @@ static int saveDcm2NiiMRS(int nConvert, struct TDCMsort dcmSort[],
 	if (ret == EXIT_SUCCESS)
 		mrsSaveBIDS(pathoutname, d0, &opts, &hdr, nameList->str[dcmSort[0].indx]);
 	// _mrsref companion writer (P2.c / P4.4): emits the trailing water-
-	// reference FID as <stem>_mrsref.nii(.gz) + <stem>_mrsref.json. Derived
-	// from the main pathoutname by substituting the _svs suffix; falls back
-	// to appending _mrsref if the user template does not embed %s/_svs.
+	// reference FID as <stem>_mrsref.nii(.gz) + <stem>_mrsref.json, named by mrsRefPath.
 	// Sidecar is identical to the main except WaterSuppressed flips to
 	// false (d.isMrsRef gates the emission in nii_SaveBIDSX).
 	if (ret == EXIT_SUCCESS && emitMrsref && fidRef != NULL) {
 		char refPath[2048] = "";
-		strncpy(refPath, pathoutname, sizeof(refPath) - 1);
-		refPath[sizeof(refPath) - 1] = '\0';
-		// Replace the last occurrence of "_svs" with "_mrsref" (suffix is the
-		// final BIDS entity, never followed by another "_svs" in a reproin
-		// stem). If not present, append "_mrsref" — the writer handles the
-		// .nii/.nii.gz extension separately.
-		char *svsLoc = strstr(refPath, "_svs");
-		char *lastSvs = NULL;
-		while (svsLoc != NULL) {
-			lastSvs = svsLoc;
-			svsLoc = strstr(svsLoc + 1, "_svs");
-		}
-		if (lastSvs != NULL) {
-			// move tail (after "_svs") into position after "_mrsref"
-			char tail[2048];
-			strncpy(tail, lastSvs + 4, sizeof(tail) - 1);
-			tail[sizeof(tail) - 1] = '\0';
-			size_t prefixLen = (size_t)(lastSvs - refPath);
-			if (prefixLen + 7 + strlen(tail) < sizeof(refPath)) {
-				memcpy(lastSvs, "_mrsref", 7);
-				strcpy(lastSvs + 7, tail);
-			} else {
-				printWarning("MRS: _mrsref path overflows buffer; dropping companion\n");
-				free(fidRef);
-				fidRef = NULL;
-			}
-		} else {
-			if (strlen(refPath) + 7 < sizeof(refPath))
-				strcat(refPath, "_mrsref");
-			else {
-				printWarning("MRS: _mrsref path overflows buffer; dropping companion\n");
-				free(fidRef);
-				fidRef = NULL;
-			}
+		if (!mrsRefPath(pathoutname, "_svs", refPath, sizeof(refPath), opts)) {
+			free(fidRef);
+			fidRef = NULL;
 		}
 		if (fidRef != NULL) {
 			// Build a companion-flavoured TDICOMdata: same metadata but
@@ -13951,10 +13953,11 @@ static int saveDcm2NiiMRS(int nConvert, struct TDCMsort dcmSort[],
 // + moveaxis((0,1,2),(2,1,0)) gives (cols,rows,slices,spec) with new[c][r][s][p]
 // = old[s][r][c][p]. NIfTI Fortran-order layout has dim[1]=cols varying
 // fastest, so we transpose with an explicit nested loop below.
-int saveDcm2NiiMRSI(int nConvert, struct TDCMsort dcmSort[],
+// part 0 writes the main CSI and sets *nParts and pathoutname; part 1 the Philips water reference.
+static int saveDcm2NiiMRSIPart(int nConvert, struct TDCMsort dcmSort[],
 					struct TDICOMdata dcmList[],
 					struct TSearchList *nameList,
-					struct TDCMopts opts) {
+					struct TDCMopts opts, int part, int *nParts, char *pathoutname) {
 	if (nConvert < 1)
 		return EXIT_FAILURE;
 	struct TDICOMdata *d0 = &dcmList[dcmSort[0].indx];
@@ -13986,7 +13989,9 @@ int saveDcm2NiiMRSI(int nConvert, struct TDCMsort dcmSort[],
 	}
 	size_t total_samples = (size_t)cols * (size_t)rows * (size_t)slices * (size_t)N_pts;
 	size_t total_bytes = total_samples * 2 * sizeof(float);
-	if ((size_t)d0->imageBytes != total_bytes) {
+	// Philips appends a water-reference CSI of the same size when WaterReferencedPhaseCorrection is YES (spec2nii's rule); otherwise, e.g. 2 dynamics, the payload stays refused
+	*nParts = ((d0->manufacturer == kMANUFACTURER_PHILIPS) && d0->isWaterReferenced && ((size_t)d0->imageBytes == 2 * total_bytes)) ? 2 : 1;
+	if ((size_t)d0->imageBytes != *nParts * total_bytes) {
 		printError("MRSI: FID payload %zu B != expected %zu B (%dx%dx%dx%d complex64)\n",
 				   (size_t)d0->imageBytes, total_bytes, cols, rows, slices, N_pts);
 		return EXIT_FAILURE;
@@ -14000,7 +14005,7 @@ int saveDcm2NiiMRSI(int nConvert, struct TDCMsort dcmSort[],
 		free(raw);
 		return EXIT_FAILURE;
 	}
-	if (fseek(fp, d0->imageStart, SEEK_SET) != 0) {
+	if (fseek(fp, (long)(d0->imageStart + part * total_bytes), SEEK_SET) != 0) {
 		fclose(fp);
 		free(raw);
 		return EXIT_FAILURE;
@@ -14301,26 +14306,55 @@ int saveDcm2NiiMRSI(int nConvert, struct TDCMsort dcmSort[],
 		else if (d0->xyzDim[1] > 1)
 			d0->mrsAcqType = kMRSAcqRow;
 	}
-	char pathoutname[2048] = "";
-	if (nii_createFilename(*d0, pathoutname, opts) == EXIT_FAILURE) {
-		free(fid);
-		return EXIT_FAILURE;
-	}
-	if (strlen(pathoutname) < 1) {
-		free(fid);
-		return EXIT_FAILURE;
+	char refPath[2048] = "";
+	char *outName = pathoutname;
+	if (part == 0) {
+		if (nii_createFilename(*d0, pathoutname, opts) == EXIT_FAILURE) {
+			free(fid);
+			return EXIT_FAILURE;
+		}
+		if (strlen(pathoutname) < 1) {
+			free(fid);
+			return EXIT_FAILURE;
+		}
+	} else {
+		if (!mrsRefPath(pathoutname, "_mrsi", refPath, sizeof(refPath), opts)) {
+			free(fid);
+			return EXIT_SUCCESS; // warned; as for SVS the main file stands
+		}
+		outName = refPath;
+		d0->isMrsRef = true; // sidecar WaterSuppressed=false
+		strcpy(d0->CSA.bidsEntitySuffix, "_mrsref");
 	}
 	char *mrsExt = mrsHdrExtJson(*d0, hdr, dcmSort, nConvert, nameList, opts);
-	int ret = nii_saveNII(pathoutname, hdr, (unsigned char *)fid, opts, *d0, mrsExt);
+	int ret = nii_saveNII(outName, hdr, (unsigned char *)fid, opts, *d0, mrsExt);
 	free(mrsExt);
 	// Report the saved output (see mrsReportConvert: the MRS path bypasses
 	// saveDcm2NiiCore's standard "Convert ..." line, so a warning above would
 	// otherwise have no associated NIfTI).
 	if (ret == EXIT_SUCCESS)
-		mrsReportConvert(nConvert, pathoutname, hdr);
+		mrsReportConvert(nConvert, outName, hdr);
 	if (ret == EXIT_SUCCESS)
-		mrsSaveBIDS(pathoutname, d0, &opts, &hdr, nameList->str[dcmSort[0].indx]);
+		mrsSaveBIDS(outName, d0, &opts, &hdr, nameList->str[dcmSort[0].indx]);
+	if (part == 1) {
+		d0->isMrsRef = false;
+		strcpy(d0->CSA.bidsEntitySuffix, "_mrsi");
+	}
 	free(fid);
+	return ret;
+}
+
+int saveDcm2NiiMRSI(int nConvert, struct TDCMsort dcmSort[],
+					struct TDICOMdata dcmList[],
+					struct TSearchList *nameList,
+					struct TDCMopts opts) {
+	char pathoutname[2048] = "";
+	int nParts = 1;
+	int ret = saveDcm2NiiMRSIPart(nConvert, dcmSort, dcmList, nameList, opts, 0, &nParts, pathoutname);
+	if ((ret == EXIT_SUCCESS) && (nParts > 1)) {
+		printMessage("MRSI: payload is 2x the CSI grid; writing the second half as the _mrsref water reference\n");
+		ret = saveDcm2NiiMRSIPart(nConvert, dcmSort, dcmList, nameList, opts, 1, &nParts, pathoutname);
+	}
 	return ret;
 }
 
