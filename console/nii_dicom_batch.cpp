@@ -8090,7 +8090,7 @@ unsigned char *nii_saveNII3DtiltFloat32(char *niiFilename, struct nifti_1_header
 	// When there is negative tilt, the image origin must be adjusted for the padding that will be added.
 	if (GNTtanPx < 0) {
 		// printMessage("Adjusting origin for %d pixels padding (float)\n", pxOffset);
-		adjustOriginForNegativeTilt(hdr, pxOffset);
+		adjustOriginForNegativeTilt(hdr, fabs(GNTtanPx * maxSliceMM));
 	}
 	int nVox2D = hdr->dim[1] * hdr->dim[2];
 	unsigned char *imOut = (unsigned char *)malloc(nVox2D * hdrIn.dim[3] * 4); // *4 as 32-bits per voxel, sizeof(float) );
@@ -8201,7 +8201,7 @@ unsigned char *nii_saveNII3Dtilt(char *niiFilename, struct nifti_1_header *hdr, 
 	// When there is negative tilt, the image origin must be adjusted for the padding that will be added.
 	if (GNTtanPx < 0) {
 		// printMessage("Adjusting origin for %d pixels padding (short)\n", pxOffset);
-		adjustOriginForNegativeTilt(hdr, pxOffset);
+		adjustOriginForNegativeTilt(hdr, fabs(GNTtanPx * maxSliceMM));
 	}
 	int nVox2D = hdr->dim[1] * hdr->dim[2];
 	unsigned char *imOut = (unsigned char *)malloc(nVox2D * hdrIn.dim[3] * 2); // *2 as 16-bits per voxel, sizeof( short) );
