@@ -32,7 +32,7 @@ Domain hazards live in on-demand docs — read the relevant one before changing 
 - MRS regression in sibling `dcm_qa_mrs`: `python3 batch.py --corpus={local,spec2nii,both}`, `python3 compare_spec2nii.py --corpus={local,spec2nii,both}`; `$SPEC2NII_DATA` must point at spec2nii test data.
 - reproinx self-check: `python3 tools/test_reproinx_sbref.py`.
 - DICOM SEG: synthetic regressions live in `../dcm_validate/dcm_qa_seg` (generator and checks `make_synthetic.py`); run its `batch.sh`.
-- CT gantry tilt and unequal slice spacing: `../dcm_validate/dcm_qa_ct`; run its `batch.sh`. Tilt synthetics in `In/Synthetic` (generator and IPP check `make_synthetic.py`); unequal spacing in `In/GE` (`SlicePositions` in `Ref/_2.json`).
+- CT gantry tilt and unequal slice spacing: `../dcm_validate/dcm_qa_ct`; run its `batch.sh`. Tilt synthetics in `In/Synthetic` (generator, raw IPP and `_Tilt` placement checks `make_synthetic.py`); unequal spacing in `In/GE` (`SlicePositions` in `Ref/_2.json`).
 - IDC edge cases (SCENARIA View 13-bit signed CT, ImagerPixelSpacing, projection views, deflated LABELMAP SEG): `../dcm_validate/dcm_qa_idc`; `batch.sh` fetches from IDC. Rules in `docs/PARSER_GOTCHAS.md`.
 - RT Dose: `../dcm_validate/dcm_qa_varian` (uint32, ascending offsets) and `dcm_qa_elekta` (uint16, descending); each `batch.sh` fetches from IDC. Rules in `docs/PARSER_GOTCHAS.md`.
 - Colour (RGB, YBR_FULL/_422, palette, RLE, JPEG, J2K, private-SQ pixel modules): `../dcm_validate/dcm_qa_rgb`; `batch.sh` needs the CMake build, Python with nibabel and pydicom, `dcmdjpeg` and `opj_decompress`; `verify.py` checks pixels against the generated pattern.

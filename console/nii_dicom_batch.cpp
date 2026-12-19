@@ -7925,23 +7925,43 @@ int siemensCtKludge(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 	return nConvert; // all images in sequential order
 } // siemensCtKludge()
 
-void adjustOriginForNegativeTilt(struct nifti_1_header *hdr, float shiftPxY) {
-	if (hdr->sform_code > 0) {
-		// Adjust the srow_* offsets along the row axis (column 1 of the sform)
-		hdr->srow_x[3] -= shiftPxY * hdr->srow_x[1];
-		hdr->srow_y[3] -= shiftPxY * hdr->srow_y[1];
-		hdr->srow_z[3] -= shiftPxY * hdr->srow_z[1];
+static float tiltRowsPerMM(struct nifti_1_header *hdr, mat44 t, float *sliceMMarray, float *offsetMin) {
+	// Shift slice s by rowsPerMM * sliceMM(s) - offsetMin rows to make the sheared slice column of t perpendicular to the rows; sets hdr to match.
+	// NaN, hdr unchanged: degenerate, padding beyond dim[2], or sheared along the columns (shifting rows cannot correct it).
+	vec3 c0 = setVec3(t.m[0][0], t.m[1][0], t.m[2][0]);
+	vec3 c1 = setVec3(t.m[0][1], t.m[1][1], t.m[2][1]);
+	vec3 c2 = setVec3(t.m[0][2], t.m[1][2], t.m[2][2]);
+	float rowsPerSlice = dotProduct(c2, c1) / dotProduct(c1, c1);
+	float colsPerSlice = dotProduct(c2, c0) / dotProduct(c0, c0); // not corrected: bounded below
+	// slice step along the plane normal: removing only the row component left a column shear that deshear_sform rotated the plane to absorb
+	vec3 perp = setVec3(c2.v[0] - rowsPerSlice * c1.v[0] - colsPerSlice * c0.v[0], c2.v[1] - rowsPerSlice * c1.v[1] - colsPerSlice * c0.v[1], c2.v[2] - rowsPerSlice * c1.v[2] - colsPerSlice * c0.v[2]);
+	float perpMM = vec3Length(perp);
+	if (!(perpMM > 0.0f)) // also NaN from a zero row column
+		return NAN;
+	float rowsPerMM = rowsPerSlice / perpMM;
+	float lo = 0.0f, hi = 0.0f, loMM = 0.0f, hiMM = 0.0f;
+	for (int s = 0; s < hdr->dim[3]; s++) {
+		float sliceMM = (sliceMMarray != NULL) ? sliceMMarray[s] : s * perpMM;
+		lo = fminf(lo, rowsPerMM * sliceMM);
+		hi = fmaxf(hi, rowsPerMM * sliceMM);
+		loMM = fminf(loMM, sliceMM);
+		hiMM = fmaxf(hiMM, sliceMM);
 	}
-	if (hdr->qform_code > 0) {
-		// Adjust the quaternion offsets using quatern_* and pixdim
-		mat44 mat = nifti_quatern_to_mat44(hdr->quatern_b, hdr->quatern_c, hdr->quatern_d,
-										   hdr->qoffset_x, hdr->qoffset_y, hdr->qoffset_z,
-										   hdr->pixdim[1], hdr->pixdim[2], hdr->pixdim[3], hdr->pixdim[0]);
-		hdr->qoffset_x -= shiftPxY * mat.m[0][1];
-		hdr->qoffset_y -= shiftPxY * mat.m[1][1];
-		hdr->qoffset_z -= shiftPxY * mat.m[2][1];
+	if (fabsf(colsPerSlice) * (hiMM - loMM) / perpMM > 0.5f) // columns moved across the stack (NaN: false)
+		return NAN;
+	if (!(hi - lo < 32767 - hdr->dim[2])) // dim[2] is a short; also NaN/inf
+		return NAN;
+	*offsetMin = lo;
+	hdr->dim[2] += (int)ceil(hi - lo);
+	mat44 m = t;
+	for (int i = 0; i < 3; i++) {
+		m.m[i][2] = perp.v[i];
+		m.m[i][3] += lo * c1.v[i];
 	}
-}
+	hdr->pixdim[3] = perpMM;
+	setQSForm(hdr, m, false);
+	return rowsPerMM;
+} // tiltRowsPerMM()
 
 // Compute the angle (in degrees) between two 3D vectors
 static float angle_between(float a[3], float b[3]) {
@@ -8048,11 +8068,9 @@ void deshear_sform(struct nifti_1_header *hdr) {
 	hdr->sform_code = NIFTI_XFORM_SCANNER_ANAT;
 } // deshear_sform()
 
-unsigned char *nii_saveNII3DtiltFloat32(char *niiFilename, struct nifti_1_header *hdr, unsigned char *im, struct TDCMopts opts, struct TDICOMdata d, float *sliceMMarray, float gantryTiltDeg, int manufacturer) {
+unsigned char *nii_saveNII3DtiltFloat32(char *niiFilename, struct nifti_1_header *hdr, unsigned char *im, struct TDCMopts opts, struct TDICOMdata d, float *sliceMMarray, mat44 tiltForm) {
 	// correct for gantry tilt - http://www.mathworks.com/matlabcentral/fileexchange/24458-dicom-gantry-tilt-correction
 	if (opts.isOnlyBIDS)
-		return im;
-	if (gantryTiltDeg == 0.0)
 		return im;
 	struct nifti_1_header hdrIn = *hdr;
 	int nVox2DIn = hdrIn.dim[1] * hdrIn.dim[2];
@@ -8062,38 +8080,22 @@ unsigned char *nii_saveNII3DtiltFloat32(char *niiFilename, struct nifti_1_header
 		printMessage("Only able to correct gantry tilt for 16-bit integer or 32-bit float data with at least 3 slices.");
 		return im;
 	}
-	printMessage("Gantry Tilt Correction is new: please validate conversions\n");
-	float GNTtanPx = tan(gantryTiltDeg / (180 / M_PI)) / hdrIn.pixdim[2]; // tangent(degrees->radian)
-// unintuitive step: reverse sign for negative gantry tilt, therefore -27deg == +27deg (why @!?#)
-//  seen in http://www.mathworks.com/matlabcentral/fileexchange/28141-gantry-detector-tilt-correction/content/gantry2.m
-//  also validated with actual data...
-#ifndef newTilt
-	if (manufacturer == kMANUFACTURER_PHILIPS) // see 'Manix' example from Osirix
-		GNTtanPx = -GNTtanPx;
-	else if ((manufacturer == kMANUFACTURER_SIEMENS) && (gantryTiltDeg > 0.0))
-		GNTtanPx = -GNTtanPx;
-	else if (manufacturer == kMANUFACTURER_GE)
-		; // do nothing
-	else if (gantryTiltDeg < 0.0)
-		GNTtanPx = -GNTtanPx; // see Toshiba examples from John Muschelli
-#endif						  // newTilt
 	float *imIn32 = (float *)im;
-	// create new output image: larger due to skew
-	//  compute how many pixels slice must be extended due to skew
-	int s = hdrIn.dim[3] - 1; // top slice
-	float maxSliceMM = fabs(s * hdrIn.pixdim[3]);
-	if (sliceMMarray != NULL)
-		maxSliceMM = fabs(sliceMMarray[s]);
-	int pxOffset = ceil(fabs(GNTtanPx * maxSliceMM));
-	// printMessage("Tilt extends slice by %d pixels", pxOffset);
-	hdr->dim[2] = hdr->dim[2] + pxOffset;
-	// When there is negative tilt, the image origin must be adjusted for the padding that will be added.
-	if (GNTtanPx < 0) {
-		// printMessage("Adjusting origin for %d pixels padding (float)\n", pxOffset);
-		adjustOriginForNegativeTilt(hdr, pxOffset);
+	float offsetMin;
+	float rowsPerMM = tiltRowsPerMM(hdr, tiltForm, sliceMMarray, &offsetMin);
+	if (isnan(rowsPerMM)) {
+		printWarning("Gantry tilt not corrected: slices sheared along the image columns, or too many padding rows\n");
+		return im;
 	}
+	printMessage("Gantry Tilt Correction is new: please validate conversions\n");
 	int nVox2D = hdr->dim[1] * hdr->dim[2];
-	unsigned char *imOut = (unsigned char *)malloc(nVox2D * hdrIn.dim[3] * 4); // *4 as 32-bits per voxel, sizeof(float) );
+	size_t nVoxOut = (size_t)hdr->dim[1] * hdr->dim[2] * hdrIn.dim[3]; // int indices below
+	unsigned char *imOut = (nVoxOut > INT_MAX) ? NULL : (unsigned char *)malloc(nVoxOut * 4);
+	if (imOut == NULL) { // raw image kept
+		printWarning("Gantry tilt not corrected: output too large\n");
+		*hdr = hdrIn;
+		return im;
+	}
 	float *imOut32 = (float *)imOut;
 	// set surrounding voxels to padding (if present) or darkest observed value
 	bool hasPixelPaddingValue = !isnan(d.pixelPaddingValue);
@@ -8112,19 +8114,14 @@ unsigned char *nii_saveNII3DtiltFloat32(char *niiFilename, struct nifti_1_header
 		imOut32[v] = pixelPaddingValue;
 	// copy skewed voxels
 	for (int s = 0; s < hdrIn.dim[3]; s++) { // for each slice
-		float sliceMM = s * hdrIn.pixdim[3];
-		if (sliceMMarray != NULL)
-			sliceMM = sliceMMarray[s]; // variable slice thicknesses
-		// sliceMM -= mmMidZ; //adjust so tilt relative to middle slice
-		if (GNTtanPx < 0)
-			sliceMM -= maxSliceMM;
-		float Offset = GNTtanPx * sliceMM;
-		float fracHi = ceil(Offset) - Offset; // ceil not floor since rI=r-Offset not rI=r+Offset
+		float sliceMM = (sliceMMarray != NULL) ? sliceMMarray[s] : s * hdr->pixdim[3]; // variable slice thicknesses
+		float Offset = rowsPerMM * sliceMM - offsetMin;
+		int rowShift = (int)ceil(Offset - 1e-4f);	// input row r - rowShift + fracHi; within 1e-4 of an integer
+		float fracHi = fmaxf(rowShift - Offset, 0.0f); // the row itself, so a rounding residual cannot lose an edge row
 		float fracLo = 1.0f - fracHi;
 		for (int r = 0; r < hdr->dim[2]; r++) { // for each row of output
-			float rI = (float)r - Offset;		// input row
-			if ((rI >= 0.0) && (rI < hdrIn.dim[2])) {
-				int rLo = floor(rI);
+			int rLo = r - rowShift;				// input row below
+			if ((rLo >= 0) && (rLo < hdrIn.dim[2])) {
 				int rHi = rLo + 1;
 				if (rHi >= hdrIn.dim[2])
 					rHi = rLo;
@@ -8156,55 +8153,36 @@ unsigned char *nii_saveNII3DtiltFloat32(char *niiFilename, struct nifti_1_header
 	return imOut;
 } // nii_saveNII3DtiltFloat32()
 
-unsigned char *nii_saveNII3Dtilt(char *niiFilename, struct nifti_1_header *hdr, unsigned char *im, struct TDCMopts opts, struct TDICOMdata d, float *sliceMMarray, float gantryTiltDeg, int manufacturer) {
+unsigned char *nii_saveNII3Dtilt(char *niiFilename, struct nifti_1_header *hdr, unsigned char *im, struct TDCMopts opts, struct TDICOMdata d, float *sliceMMarray, mat44 tiltForm) {
 	// correct for gantry tilt - http://www.mathworks.com/matlabcentral/fileexchange/24458-dicom-gantry-tilt-correction
 	if (opts.isOnlyBIDS)
-		return im;
-	if (gantryTiltDeg == 0.0)
 		return im;
 	struct nifti_1_header hdrIn = *hdr;
 	int nVox2DIn = hdrIn.dim[1] * hdrIn.dim[2];
 	if ((nVox2DIn < 1) || (hdrIn.dim[0] != 3) || (hdrIn.dim[3] < 3))
 		return im;
 	if (hdrIn.datatype == DT_FLOAT32)
-		return nii_saveNII3DtiltFloat32(niiFilename, hdr, im, opts, d, sliceMMarray, gantryTiltDeg, manufacturer);
+		return nii_saveNII3DtiltFloat32(niiFilename, hdr, im, opts, d, sliceMMarray, tiltForm);
 	if (hdrIn.datatype != DT_INT16) {
 		printMessage("Only able to correct gantry tilt for 16-bit integer data with at least 3 slices.");
 		return im;
 	}
-	printMessage("Gantry Tilt Correction is new: please validate conversions\n");
-	float GNTtanPx = tan(gantryTiltDeg / (180 / M_PI)) / hdrIn.pixdim[2]; // tangent(degrees->radian)
-// unintuitive step: reverse sign for negative gantry tilt, therefore -27deg == +27deg (why @!?#)
-//  seen in http://www.mathworks.com/matlabcentral/fileexchange/28141-gantry-detector-tilt-correction/content/gantry2.m
-//  also validated with actual data...
-#ifndef newTilt
-	if (manufacturer == kMANUFACTURER_PHILIPS) // see 'Manix' example from Osirix
-		GNTtanPx = -GNTtanPx;
-	else if ((manufacturer == kMANUFACTURER_SIEMENS) && (gantryTiltDeg > 0.0))
-		GNTtanPx = -GNTtanPx;
-	else if (manufacturer == kMANUFACTURER_GE)
-		; // do nothing
-	else if (gantryTiltDeg < 0.0)
-		GNTtanPx = -GNTtanPx; // see Toshiba examples from John Muschelli
-#endif						  // newTilt
 	short *imIn16 = (short *)im;
-	// create new output image: larger due to skew
-	//  compute how many pixels slice must be extended due to skew
-	int s = hdrIn.dim[3] - 1; // top slice
-	float maxSliceMM = fabs(s * hdrIn.pixdim[3]);
-	if (sliceMMarray != NULL)
-		maxSliceMM = fabs(sliceMMarray[s]);
-	int pxOffset = ceil(fabs(GNTtanPx * maxSliceMM));
-	// printMessage("Tilt extends slice by %d pixels", pxOffset);
-	hdr->dim[2] = hdr->dim[2] + pxOffset;
-
-	// When there is negative tilt, the image origin must be adjusted for the padding that will be added.
-	if (GNTtanPx < 0) {
-		// printMessage("Adjusting origin for %d pixels padding (short)\n", pxOffset);
-		adjustOriginForNegativeTilt(hdr, pxOffset);
+	float offsetMin;
+	float rowsPerMM = tiltRowsPerMM(hdr, tiltForm, sliceMMarray, &offsetMin);
+	if (isnan(rowsPerMM)) {
+		printWarning("Gantry tilt not corrected: slices sheared along the image columns, or too many padding rows\n");
+		return im;
 	}
+	printMessage("Gantry Tilt Correction is new: please validate conversions\n");
 	int nVox2D = hdr->dim[1] * hdr->dim[2];
-	unsigned char *imOut = (unsigned char *)malloc(nVox2D * hdrIn.dim[3] * 2); // *2 as 16-bits per voxel, sizeof( short) );
+	size_t nVoxOut = (size_t)hdr->dim[1] * hdr->dim[2] * hdrIn.dim[3]; // int indices below
+	unsigned char *imOut = (nVoxOut > INT_MAX) ? NULL : (unsigned char *)malloc(nVoxOut * 2);
+	if (imOut == NULL) { // raw image kept
+		printWarning("Gantry tilt not corrected: output too large\n");
+		*hdr = hdrIn;
+		return im;
+	}
 	short *imOut16 = (short *)imOut;
 	// set surrounding voxels to padding (if present) or darkest observed value
 	bool hasPixelPaddingValue = !isnan(d.pixelPaddingValue);
@@ -8224,19 +8202,14 @@ unsigned char *nii_saveNII3Dtilt(char *niiFilename, struct nifti_1_header *hdr, 
 	// copy skewed voxels
 	int isSeg = d.modality == kMODALITY_SEG;
 	for (int s = 0; s < hdrIn.dim[3]; s++) { // for each slice
-		float sliceMM = s * hdrIn.pixdim[3];
-		if (sliceMMarray != NULL)
-			sliceMM = sliceMMarray[s]; // variable slice thicknesses
-		// sliceMM -= mmMidZ; //adjust so tilt relative to middle slice
-		if (GNTtanPx < 0)
-			sliceMM -= maxSliceMM;
-		float Offset = GNTtanPx * sliceMM;
-		float fracHi = ceil(Offset) - Offset; // ceil not floor since rI=r-Offset not rI=r+Offset
+		float sliceMM = (sliceMMarray != NULL) ? sliceMMarray[s] : s * hdr->pixdim[3]; // variable slice thicknesses
+		float Offset = rowsPerMM * sliceMM - offsetMin;
+		int rowShift = (int)ceil(Offset - 1e-4f);	// input row r - rowShift + fracHi; within 1e-4 of an integer
+		float fracHi = fmaxf(rowShift - Offset, 0.0f); // the row itself, so a rounding residual cannot lose an edge row
 		float fracLo = 1.0f - fracHi;
 		for (int r = 0; r < hdr->dim[2]; r++) { // for each row of output
-			float rI = (float)r - Offset;		// input row
-			if ((rI >= 0.0) && (rI < hdrIn.dim[2])) {
-				int rLo = floor(rI);
+			int rLo = r - rowShift;				// input row below
+			if ((rLo >= 0) && (rLo < hdrIn.dim[2])) {
 				int rHi = rLo + 1;
 				if (rHi >= hdrIn.dim[2])
 					rHi = rLo;
@@ -12756,6 +12729,7 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 	// with tilt, the bed direction come from ImagePositionPatient; restored after the
 	// raw save so _Tilt/_Eq keep their inputs.
 	bool isRawGeometry = false;
+	mat44 tiltForm = sForm; // _Tilt input: the sheared, ImagePositionPatient-based raw transform
 	float rawSrow[3][4];
 	memcpy(rawSrow[0], hdr0.srow_x, sizeof(rawSrow[0]));
 	memcpy(rawSrow[1], hdr0.srow_y, sizeof(rawSrow[1]));
@@ -12838,6 +12812,14 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		float inPlane = hdr0.pixdim[1] * hdr0.pixdim[2];
 		if (inPlane > 0.0f)
 			hdr0.pixdim[3] = fabsf(nifti_mat33_determ(m33)) / inPlane;
+		LOAD_MAT44(tiltForm, hdr0.srow_x[0], hdr0.srow_x[1], hdr0.srow_x[2], hdr0.srow_x[3], hdr0.srow_y[0], hdr0.srow_y[1], hdr0.srow_y[2], hdr0.srow_y[3], hdr0.srow_z[0], hdr0.srow_z[1], hdr0.srow_z[2], hdr0.srow_z[3]);
+		// _Tilt slice column along the ImagePositionPatient span (the raw column assumes the bed runs along z)
+		float spanLen = vec3Length(rawSpan);
+		if ((spanLen > 0.0f) && (rawStep > 0.0f)) { // false if NaN
+			float sign = ((rawSpan.v[0] * m33.m[0][2] + rawSpan.v[1] * m33.m[1][2] + rawSpan.v[2] * m33.m[2][2]) < 0.0f) ? -1.0f : 1.0f;
+			for (int i = 0; i < 3; i++)
+				tiltForm.m[i][2] = sign * rawStep * rawSpan.v[i] / spanLen;
+		}
 		// Without shear the sform is also a qform: keep the two in agreement.
 		if (isSameFloatGE(dcmList[indx0].gantryTilt, 0.0)) {
 			mat44 m44;
@@ -12954,14 +12936,20 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		hdr0.qoffset_y = rawQform[4];
 		hdr0.qoffset_z = rawQform[5];
 	}
+	bool isTiltSheared = false; // pixels still follow the sheared stack, not sForm
 	if ((dcmList[indx0].gantryTilt != 0.0) && (!dcmList[indx0].isUncalibratedTomo)) { // tilt/spacing writers would restore scanner transforms
 		setQSForm(&hdr0, sForm, true);
+		isTiltSheared = true;
 		// if (dcmList[indx0].isResampled) { //we no detect based on image orientation https://github.com/rordenlab/dcm2niix/issues/253
 		//  printMessage("Tilt correction skipped: 0008,2111 reports RESAMPLED\n");
 		// } else
 		if (opts.isTiltCorrect) {
-			imgM = nii_saveNII3Dtilt(pathoutname, &hdr0, imgM, opts, dcmList[dcmSort[0].indx], sliceMMarray, dcmList[indx0].gantryTilt, dcmList[indx0].manufacturer);
-			strcat(pathoutname, "_Tilt");
+			unsigned char *imgTilt = nii_saveNII3Dtilt(pathoutname, &hdr0, imgM, opts, dcmList[dcmSort[0].indx], sliceMMarray, tiltForm);
+			if (imgTilt != imgM) { // resampled (not 4D, -b o, ...)
+				strcat(pathoutname, "_Tilt");
+				isTiltSheared = false;
+			}
+			imgM = imgTilt;
 		} else
 			printMessage("Tilt correction skipped\n");
 	}
@@ -12975,6 +12963,8 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 			printMessage("Slice thickness correction skipped: uncalibrated tomosynthesis\n");
 		} else if (!opts.isEquidistantCorrect)
 			printMessage("Slice thickness correction skipped\n");
+		else if (isTiltSheared)
+			printMessage("Slice thickness correction skipped: gantry tilt not corrected\n");
 		else
 			eqCode = nii_saveNII3Deq(pathoutname, hdr0, imgM, opts, dcmList[dcmSort[0].indx], sliceMMarray);
 		free(sliceMMarray);
