@@ -3880,7 +3880,7 @@ static unsigned char *nii_loadImgYBR422(char *imgname, struct nifti_1_header hdr
 	if (src == NULL)
 		return NULL;
 	size_t nPairs = nii_ImgBytes(packed) / 4;
-	if ((uint64_t)nPairs * 6 > INT_MAX) { // nii_rgb2planar uses int offsets
+	if ((uint64_t)nPairs * 6 > SIZE_MAX) { // wasm32: the expanded size wraps
 		printError("YBR_FULL_422 image too large: %s\n", imgname);
 		free(src);
 		return NULL;
@@ -4006,22 +4006,22 @@ unsigned char *nii_rgb2planar(unsigned char *bImg, struct nifti_1_header *hdr, i
 		return bImg;
 	if (isPlanar == 1)
 		return bImg; // return nii_bgr2rgb(bImg,hdr);
-	int dim3to7 = 1;
+	size_t dim3to7 = 1; // size_t: RGB volumes can exceed 2 GB
 	for (int i = 3; i < 8; i++)
 		if (hdr->dim[i] > 1)
 			dim3to7 = dim3to7 * hdr->dim[i];
-	int sliceBytes8 = hdr->dim[1] * hdr->dim[2];
-	int sliceBytes24 = sliceBytes8 * 3;
+	size_t sliceBytes8 = (size_t)hdr->dim[1] * hdr->dim[2];
+	size_t sliceBytes24 = sliceBytes8 * 3;
 	unsigned char *slice24 = (unsigned char *)malloc(sizeof(unsigned char) * (sliceBytes24));
 	// printMessage("rgb->planar %dx%dx%d\n", hdr->dim[1],hdr->dim[2], dim3to7);
-	int sliceOffsetR = 0;
-	for (int sl = 0; sl < dim3to7; sl++) {					// for each 2D slice
+	size_t sliceOffsetR = 0;
+	for (size_t sl = 0; sl < dim3to7; sl++) {				// for each 2D slice
 		memcpy(slice24, &bImg[sliceOffsetR], sliceBytes24); // TPX memcpy(&slice24, &bImg[sliceOffsetR], sliceBytes24);
-		int sliceOffsetG = sliceOffsetR + sliceBytes8;
-		int sliceOffsetB = sliceOffsetR + 2 * sliceBytes8;
-		int i = 0;
-		int j = 0;
-		for (int rgb = 0; rgb < sliceBytes8; rgb++) {
+		size_t sliceOffsetG = sliceOffsetR + sliceBytes8;
+		size_t sliceOffsetB = sliceOffsetR + 2 * sliceBytes8;
+		size_t i = 0;
+		size_t j = 0;
+		for (size_t rgb = 0; rgb < sliceBytes8; rgb++) {
 			bImg[sliceOffsetR + j] = slice24[i++];
 			bImg[sliceOffsetG + j] = slice24[i++];
 			bImg[sliceOffsetB + j] = slice24[i++];
@@ -6225,7 +6225,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 	// int numFirstPatientPosition = 0;
 	int nDimIndxVal = -1; // tracks Philips kDimensionIndexValues
 	bool isParametricMap = false;
-	bool isRTDose = false, isBreastTomo = false, isDVHSeen = false, isXYSpacingPartial = false, isPhilips3DUS = false;
+	bool isRTDose = false, isBreastTomo = false, isDVHSeen = false, isXYSpacingPartial = false, isPhilips3DUS = false, isGE3DModel = false;
 	float doseScale = NAN, doseStep = NAN;
 	int nPMChannel = 0; // -1: unusable
 	int pmFrame = 0;
@@ -6660,7 +6660,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 				nNestPos++;
 				if (nNestPos >= kMaxNestPost)
 					nNestPos = kMaxNestPost - 1;
-				nestPos[nNestPos] = itemTagLength + lFileOffset + lPos;
+				nestPos[nNestPos] = itemTagLength + lFileOffset + lPos + 8; // item end + 4: popped once a tag starts at the end (lPos is past that tag); +0 popped up to 8 bytes early, skipping a short last element
 			}
 			lLength = 4;
 			sqDepth++;
@@ -6974,6 +6974,7 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 			isRTDose = strcmp(mediaUID, "1.2.840.10008.5.1.4.1.1.481.2") == 0;
 			isBreastTomo = strcmp(mediaUID, "1.2.840.10008.5.1.4.1.1.13.1.3") == 0;
 			isPhilips3DUS = strcmp(mediaUID, "1.2.840.113543.6.6.1.3.10002") == 0;
+			isGE3DModel = strcmp(mediaUID, "1.2.840.113619.4.26") == 0;
 			d.isRadiograph = projectionSOP(mediaUID) == 2;
 			d.isProjection = projectionSOP(mediaUID) > 0;
 			if (groupElement == (kSOPClassUID))
@@ -10896,6 +10897,11 @@ struct TDICOMdata readDICOMx(char *fname, struct TDCMprefs *prefs, struct TDTI4D
 		printWarning("Philips private 3D ultrasound (SOP 1.2.840.113543.6.6.1.3.10002) is not converted: %s\n", fname);
 		d.isValid = false;
 		d.imageStart = 1; // -s y ignores isValid
+	}
+	if (isGE3DModel) { // the model is in private tags: (7FE0,0010) holds a placeholder ramp
+		printWarning("GE private 3D model (SOP 1.2.840.113619.4.26) is not converted: %s\n", fname);
+		d.isValid = false;
+		d.imageStart = 1;
 	}
 #ifndef SHRT_MAX
 #define SHRT_MAX 32767

@@ -495,10 +495,11 @@ int convert_foreign(const char *fn, struct TDCMopts opts) {
 	img = readEcat7(fn, &dcm, &hdr, opts, false); // false: silent, do not report if file is not ECAT format
 	if (!img)
 		return EXIT_FAILURE;
-	char niiFilename[1024];
+	char niiFilename[2048] = ""; // nii_createFilename copies up to 2048 bytes
 	int ret = nii_createFilename(dcm, niiFilename, opts);
 	if (ret != EXIT_SUCCESS) {
 		printError("Failed to save ECAT as '%s'\n", niiFilename);
+		free(img);
 		return ret;
 	}
 	printMessage("Saving ECAT as '%s'\n", niiFilename);

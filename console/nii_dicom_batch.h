@@ -62,6 +62,7 @@ struct TDicomSeries {
 #define kNAME_CONFLICT_SKIP 0		// 0 = write nothing for a file that exists with desired name
 #define kNAME_CONFLICT_OVERWRITE 1	// 1 = overwrite existing file with same name
 #define kNAME_CONFLICT_ADD_SUFFIX 2 // default 2 = write with new suffix as a new file
+#define kNAME_CONFLICT_NONE -1		// internal: return the name unchanged, the caller resolves conflicts (physio)
 
 #define kMaximize16BitRange_False 0 // e.g. raw UINT16 values 0..4095 saved as INT16 (e.g. AFNI preserves INT16 "short", converts UINT16 to float32)
 #define kMaximize16BitRange_True 1	// e.g. raw UINT16 values 0..4095 saved as 0..61425 UINT16 (SPM free precision)

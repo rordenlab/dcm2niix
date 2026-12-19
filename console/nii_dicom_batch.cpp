@@ -5753,6 +5753,10 @@ int nii_createFilename(struct TDICOMdata dcm, char *niiFilename, struct TDCMopts
 	strcat(baseoutname, outname);
 	char pathoutname[2048] = {""};
 	strcat(pathoutname, baseoutname);
+	if (opts.isRenameNotConvert || (opts.nameConflictBehavior == kNAME_CONFLICT_NONE)) { // NIfTI names do not apply: copyFile byte-compares existing targets
+		strcpy(niiFilename, pathoutname);
+		return EXIT_SUCCESS;
+	}
 	if (isListOnly && (opts.nameConflictBehavior != kNAME_CONFLICT_ADD_SUFFIX)) { // -w 0/1: the name a conversion would use or skip
 		strcpy(niiFilename, pathoutname);
 		return EXIT_SUCCESS;
@@ -5806,6 +5810,8 @@ void nii_createDummyFilename(char *niiFilename, struct TDCMopts opts) {
 	strcpy(d.studyInstanceUID, "");
 	strcpy(d.bodyPartExamined, "");
 	strcpy(opts.indirParent, "myFolder");
+	opts.numSeries = -1; // list only: an example name must not create folders or delete files
+	opts.isRenameNotConvert = false;
 	char niiFilenameBase[PATH_MAX] = {"/usr/myFolder/dicom.dcm"};
 	nii_createFilename(d, niiFilenameBase, opts);
 	strcpy(niiFilename, "Example output filename: '");
@@ -10781,6 +10787,30 @@ static PhysioEmitStatus physioBidsEmitStream(const char *baseName, const char *l
 	return wroteOk ? kPhysioEmitOk : kPhysioEmitFailed;
 }
 
+// True if any <stem>_recording-<label>_physio file exists: the labels depend on the recording.
+static bool physioExists(const char *stem) {
+	char dirPath[PATH_MAX] = ".";
+	const char *name = strrchr(stem, kPathSeparator);
+	if (name != NULL) {
+		snprintf(dirPath, sizeof(dirPath), "%.*s", (int)(name - stem), stem);
+		name++;
+	} else
+		name = stem;
+	tinydir_dir dir;
+	if (tinydir_open(&dir, dirPath) != 0)
+		return false;
+	size_t n = strlen(name);
+	bool hit = false;
+	while (dir.has_next && !hit) {
+		tinydir_file file;
+		if (tinydir_readfile(&dir, &file) == 0)
+			hit = (strncmp(file.name, name, n) == 0) && (strncmp(file.name + n, "_recording-", 11) == 0) && (strstr(file.name + n, "_physio.") != NULL);
+		tinydir_next(&dir);
+	}
+	tinydir_close(&dir);
+	return hit;
+}
+
 // Write `<base>_recording-<label>_physio.tsv.gz` (gzipped, no header row,
 // per BIDS convention) plus the matching JSON sidecar with Columns,
 // SamplingFrequency, and StartTime. NaN signal values are emitted as
@@ -11831,9 +11861,32 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 			}
 			struct TDICOMdata dPhysio = dcmList[pIdx];
 			dPhysio.isRawDataStorage = false;
+			// The stem can equal an imaging name: apply -w to the physio outputs, not the image
+			struct TDCMopts nameOpts = opts;
+			nameOpts.nameConflictBehavior = kNAME_CONFLICT_NONE;
 			char baseName[PATH_MAX] = {""};
-			if ((nii_createFilename(dPhysio, baseName, opts) == EXIT_FAILURE) || (strlen(baseName) < 1))
+			if ((nii_createFilename(dPhysio, baseName, nameOpts) == EXIT_FAILURE) || (strlen(baseName) < 1))
 				return EXIT_FAILURE; // an empty stem would write into the working directory
+			if (physioExists(baseName)) {
+				if (opts.nameConflictBehavior == kNAME_CONFLICT_SKIP) {
+					printWarning("Skipping existing physio %s_recording-*\n", baseName);
+					return EXIT_FAILURE;
+				}
+				if (opts.nameConflictBehavior == kNAME_CONFLICT_ADD_SUFFIX) {
+					size_t len = strlen(baseName);
+					char c = 'a';
+					for (; (c <= 'z') && (len + 1 < sizeof(baseName)); c++) {
+						baseName[len] = c;
+						baseName[len + 1] = '\0';
+						if (!physioExists(baseName))
+							break;
+					}
+					if ((c > 'z') || (len + 1 >= sizeof(baseName))) {
+						printError("Too many physio recordings with the name %.*s\n", (int)len, baseName);
+						return EXIT_FAILURE;
+					}
+				} // -w 1: the writers replace their files
+			}
 			if (dcmList[pIdx].isXAPhysio)
 				return xaPhysioConvert(dcmList[pIdx], nameList->str[pIdx], baseName, opts);
 			return cmrrPhysioConvert(dcmList[pIdx], nameList->str[pIdx], baseName, opts);
@@ -16050,8 +16103,11 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 		TWarnings warnings = setWarnings();
 		// Create the first series from the first DICOM file
 		TDicomSeries firstSeries;
+		struct TDCMopts listOpts = *opts; // scan only: names must not create folders or delete files
+		listOpts.numSeries = -1;
+		listOpts.isRenameNotConvert = false;
 		char firstSeriesName[2048] = "";
-		nii_createFilename(dcmList[0], firstSeriesName, *opts);
+		nii_createFilename(dcmList[0], firstSeriesName, listOpts);
 		firstSeries.name = firstSeriesName;
 		firstSeries.representativeData = dcmList[0];
 		// dcmList[0] owns deID_CS[]; null the shallow copy in the retained R-side struct.
@@ -16076,7 +16132,7 @@ int nii_loadDirCore(char *indir, struct TDCMopts *opts) {
 			if (!matched) {
 				TDicomSeries nextSeries;
 				char nextSeriesName[2048] = "";
-				nii_createFilename(dcmList[i], nextSeriesName, *opts);
+				nii_createFilename(dcmList[i], nextSeriesName, listOpts);
 				nextSeries.name = nextSeriesName;
 				nextSeries.representativeData = dcmList[i];
 				// dcmList[i] owns deID_CS[]; null the shallow copy in the retained R-side struct.
