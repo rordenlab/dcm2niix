@@ -4508,19 +4508,29 @@ unsigned char *nii_loadImgJPEGC3(char *imgname, struct nifti_1_header hdr, struc
 		size_t slicesz = nii_SliceBytes(hdr);
 		size_t imgsz = slicesz * nFrames;
 		size_t pos = 0;
+		size_t fileLen = 0;
+		uint8_t *file = read_JPEG_SOF_0XC3(imgname, &fileLen); // once, not per frame
 		unsigned char *bImg = (unsigned char *)malloc(imgsz);
+		if ((file == NULL) || (bImg == NULL)) {
+			free(file);
+			free(bImg);
+			free(offsetRA);
+			return NULL;
+		}
 		for (int frame = 0; frame < nFrames; frame++) {
 			if (isVerbose)
 				printMessage("JPEG frame %d has %ld bytes @ %ld\n", frame, offsetRA[frame].size, offsetRA[frame].offset);
-			unsigned char *ret = decode_JPEG_SOF_0XC3(imgname, (int)offsetRA[frame].offset, false, &dimX, &dimY, &bits, &frames, (int)offsetRA[frame].size);
+			unsigned char *ret = decode_JPEG_SOF_0XC3_mem(file, fileLen, (int)offsetRA[frame].offset, false, &dimX, &dimY, &bits, &frames, (int)offsetRA[frame].size, false);
 			if (ret == NULL) {
 				printMessage("Unable to decode JPEG. Please use dcmdjpeg to uncompress data.\n");
+				free(file);
 				free(bImg);
 				free(offsetRA);
 				return NULL;
 			}
 			if (!isJPEGC3SliceOK(dimX, dimY, bits, frames, 1, hdr)) {
 				free(ret);
+				free(file);
 				free(bImg);
 				free(offsetRA);
 				return NULL;
@@ -4529,6 +4539,7 @@ unsigned char *nii_loadImgJPEGC3(char *imgname, struct nifti_1_header hdr, struc
 			free(ret);
 			pos += slicesz;
 		}
+		free(file);
 		free(offsetRA);
 		return bImg;
 	}

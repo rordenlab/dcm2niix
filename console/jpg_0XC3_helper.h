@@ -1,12 +1,8 @@
 /*
- * huffman_bitreader.h  (with optional fast lookup)
+ * Marker parsing, canonical Huffman tables and entropy decoding for jpg_0XC3.cpp
  *
- * Header-only combined JPEG-aware bitreader and canonical Huffman decoder.
- *
- * This version adds an optional fast prefix lookup (HB_FAST_LOOKUP_BITS, default 9).
- * See the comment above for usage and tradeoffs.
- *
- * Based on the user's header in the workspace. See: :contentReference[oaicite:2]{index=2}
+ * The scan is unstuffed once (openScan), so the sample loop refills a 64-bit buffer without testing for markers.
+ * A sample is a Huffman code (its value is the number of difference bits) and those bits: one table lookup gives both lengths.
  */
 
 #ifndef HUFFMAN_BITREADER_H
@@ -26,9 +22,15 @@
 #define HB_ERR_NOMEM -4
 #define HB_ERR_FORMAT -5
 
-/* Fast lookup width (tuneable). Default 9 -> 512 entries -> 2048 bytes per table (int32_t entries). */
-#ifndef HB_FAST_LOOKUP_BITS
-#define HB_FAST_LOOKUP_BITS 9
+// Prefix lengths of the lookup tables. At most 13: two entries (13 + 15 bits each) must fit in one 56-bit refill.
+#ifndef kLookupBits
+#define kLookupBits 10
+#endif
+#ifndef kMultiBits
+#define kMultiBits 12
+#endif
+#ifndef kSmallMultiBits
+#define kSmallMultiBits 10
 #endif
 
 #ifdef __cplusplus
@@ -41,16 +43,6 @@ typedef struct {
 	size_t len;
 	size_t idx;
 } DataStream;
-
-/* BitReader structure */
-typedef struct {
-	const uint8_t *buf;
-	size_t len;
-	size_t idx;
-	uint32_t bitbuf;
-	int bits_in_buf;
-	int marker;
-} BitReader;
 
 /* Frame / Scan headers (minimal) */
 typedef struct {
@@ -66,11 +58,6 @@ typedef struct {
 	int val_ptr[17];
 	uint8_t *vals;
 	int num_vals;
-
-	/* fast lookup */
-	int fast_bits; /* HB_FAST_LOOKUP_BITS or 0 if unused */
-	int fast_size; /* 1<<fast_bits */
-	int32_t *fast; /* array[fast_size] storing (len<<24)|symbol or -1 if no match */
 } HuffTable;
 
 typedef struct {
@@ -98,29 +85,15 @@ typedef struct {
 	FrameHeader frame;
 	ScanHeader scan;
 	HuffTable huffTables[4][2]; // t (0..3) x class (0=DC,1=AC)
-	BitReader br;
 
 	int xDim, yDim;
-	int xLoc, yLoc;
 	int precision;
 	int numComp;
-	uint16_t *output; // 16-bit per sample
 	int selection;
 } Decoder;
 
-/* BitReader API (declarations) */
-static inline void br_init(BitReader *br, const uint8_t *buf, size_t len, size_t start_idx);
-static inline int br_get_bits(BitReader *br, int n, uint32_t *out);
-static inline int br_get_bit(BitReader *br, int *out_bit);
-static inline void br_byte_align(BitReader *br);
-static inline int br_get_marker(BitReader *br, uint16_t *marker_out);
-static inline int br_read16_be(BitReader *br, uint16_t *out16);
-
-/* Huffman API (declarations) */
-static inline int hb_huff_build_from_dht(HuffTable *h, const uint8_t bits[17], const uint8_t *vals, int num_vals);
 static inline int hb_huff_build_from_dht_block(HuffTable *h, const uint8_t *dht_bits16, const uint8_t *dht_vals, int num_vals);
 static inline void hb_huff_free(HuffTable *h);
-static inline int hb_huff_decode_symbol(HuffTable *h, BitReader *br, int *sym);
 
 #ifdef __cplusplus
 }
@@ -143,131 +116,6 @@ static inline uint8_t ds_get8(DataStream *s) {
 	if (s->idx + 1 > s->len)
 		return 0;
 	return s->buf[s->idx++];
-}
-
-/* ---- BitReader implementation ---- */
-
-static inline void br_init(BitReader *br, const uint8_t *buf, size_t len, size_t start_idx) {
-	if (!br)
-		return;
-	br->buf = buf;
-	br->len = len;
-	br->idx = start_idx;
-	br->bitbuf = 0;
-	br->bits_in_buf = 0;
-	br->marker = 0;
-}
-
-static inline int br_read_byte_jpeg(BitReader *br, uint8_t *byte) {
-	if (!br || !byte)
-		return 0;
-	if (br->marker)
-		return -1;
-	if (br->idx >= br->len)
-		return 0;
-	uint8_t v = br->buf[br->idx++];
-	if (v != 0xFF) {
-		*byte = v;
-		return 1;
-	}
-	if (br->idx >= br->len)
-		return 0;
-	uint8_t next = br->buf[br->idx++];
-	if (next == 0x00) {
-		*byte = 0xFF;
-		return 1;
-	}
-	br->marker = 0xFF00 | (uint16_t)next;
-	return -1;
-}
-
-static inline int br_ensure_bits(BitReader *br, int need) {
-	while (br->bits_in_buf < need) {
-		uint8_t b;
-		int r = br_read_byte_jpeg(br, &b);
-		if (r == 1) {
-			br->bitbuf = (br->bitbuf << 8) | b;
-			br->bits_in_buf += 8;
-			continue;
-		} else if (r == 0)
-			return HB_ERR_EOF;
-		else
-			return HB_ERR_MARKER;
-	}
-	return HB_OK;
-}
-
-static inline int br_get_bits(BitReader *br, int n, uint32_t *out) {
-	if (!br || !out || n <= 0 || n > 16)
-		return HB_ERR_BADARG;
-	int r = br_ensure_bits(br, n);
-	if (r != HB_OK)
-		return r;
-	int shift = br->bits_in_buf - n;
-	uint32_t mask = ((1u << n) - 1u);
-	uint32_t value = (br->bitbuf >> shift) & mask;
-	br->bits_in_buf -= n;
-	if (br->bits_in_buf == 0)
-		br->bitbuf = 0;
-	else
-		br->bitbuf &= ((1u << br->bits_in_buf) - 1u);
-	*out = value;
-	return HB_OK;
-}
-
-static inline int br_get_bit(BitReader *br, int *out_bit) {
-	uint32_t v;
-	int r = br_get_bits(br, 1, &v);
-	if (r != HB_OK)
-		return r;
-	if (out_bit)
-		*out_bit = (int)v;
-	return HB_OK;
-}
-
-static inline void br_byte_align(BitReader *br) {
-	if (!br)
-		return;
-	int drop = br->bits_in_buf % 8;
-	if (drop > 0) {
-		br->bits_in_buf -= drop;
-		if (br->bits_in_buf == 0)
-			br->bitbuf = 0;
-		else
-			br->bitbuf &= ((1u << br->bits_in_buf) - 1u);
-	}
-}
-
-static inline int br_get_marker(BitReader *br, uint16_t *marker_out) {
-	if (!br)
-		return 0;
-	if (br->marker) {
-		if (marker_out)
-			*marker_out = (uint16_t)br->marker;
-		return 1;
-	}
-	return 0;
-}
-
-static inline int br_read16_be(BitReader *br, uint16_t *out16) {
-	if (!br || !out16)
-		return HB_ERR_BADARG;
-	br_byte_align(br);
-	uint8_t b1, b2;
-	int r = br_read_byte_jpeg(br, &b1);
-	if (r == 1) {
-		r = br_read_byte_jpeg(br, &b2);
-		if (r == 1) {
-			*out16 = (uint16_t)((b1 << 8) | b2);
-			return HB_OK;
-		} else if (r == -1)
-			return HB_ERR_MARKER;
-		else
-			return HB_ERR_EOF;
-	} else if (r == -1)
-		return HB_ERR_MARKER;
-	else
-		return HB_ERR_EOF;
 }
 
 /* ---- Huffman table build & decode (canonical) ---- */
@@ -317,51 +165,6 @@ static inline int read_DHT_and_build(DataStream *ds, HuffTable out[4][2]) {
 	return 0;
 }
 
-/* Internal helper: build fast lookup table for canonical codes.
-   fast_bits = HB_FAST_LOOKUP_BITS (or 0 to disable)
-   fast array entries are int32: (len << 24) | (symbol & 0xFF)
-   -1 indicates no fast match (use progressive fallback)
-*/
-static inline int build_fast_table(HuffTable *h, int fast_bits) {
-	if (!h)
-		return HB_ERR_BADARG;
-	if (fast_bits <= 0) {
-		h->fast_bits = 0;
-		h->fast = NULL;
-		h->fast_size = 0;
-		return HB_OK;
-	}
-	int size = 1 << fast_bits;
-	int32_t *tbl = (int32_t *)malloc((size_t)size * sizeof(int32_t));
-	if (!tbl)
-		return HB_ERR_NOMEM;
-	for (int i = 0; i < size; ++i)
-		tbl[i] = -1;
-	// For each code length L <= fast_bits, expand numeric codes to prefix ranges
-	for (int L = 1; L <= fast_bits && L <= 16; ++L) {
-		if (h->min_code[L] == 0xFFFF)
-			continue;
-		uint32_t base = h->min_code[L];
-		int count = (int)(h->max_code[L] - h->min_code[L] + 1);
-		int ptr = h->val_ptr[L];
-		for (int k = 0; k < count; ++k) {
-			uint32_t code = base + (uint32_t)k;
-			// code is L bits; expand to fast_bits by shifting left
-			uint32_t start = code << (fast_bits - L);
-			uint32_t end = ((code + 1u) << (fast_bits - L)) - 1u;
-			if (end >= (uint32_t)size)
-				end = (uint32_t)size - 1u;
-			int32_t packed = (L << 24) | (h->vals[ptr + k] & 0xFF);
-			for (uint32_t idx = start; idx <= end; ++idx)
-				tbl[idx] = packed;
-		}
-	}
-	h->fast_bits = fast_bits;
-	h->fast_size = size;
-	h->fast = tbl;
-	return HB_OK;
-}
-
 /* hb_huff_build_from_dht: build canonical table from bits[1..16] and vals[] */
 static inline int hb_huff_build_from_dht(HuffTable *h, const uint8_t bits[17], const uint8_t *vals, int num_vals) {
 	if (!h || !bits || (num_vals > 0 && !vals))
@@ -402,18 +205,6 @@ static inline int hb_huff_build_from_dht(HuffTable *h, const uint8_t bits[17], c
 		hb_huff_free(h);
 		return HB_ERR_FORMAT;
 	}
-	// build fast table if configured
-#if HB_FAST_LOOKUP_BITS > 0
-	if (build_fast_table(h, HB_FAST_LOOKUP_BITS) != HB_OK) {
-		// failed to build fast table -> free and continue without fast
-		if (h->fast) {
-			free(h->fast);
-			h->fast = NULL;
-			h->fast_bits = 0;
-			h->fast_size = 0;
-		}
-	}
-#endif
 	return HB_OK;
 }
 
@@ -428,7 +219,7 @@ static inline int hb_huff_build_from_dht_block(HuffTable *h, const uint8_t *dht_
 	return hb_huff_build_from_dht(h, bits, dht_vals, num_vals);
 }
 
-/* Free HuffTable resources (including fast table) */
+/* Free HuffTable resources */
 static inline void hb_huff_free(HuffTable *h) {
 	if (!h)
 		return;
@@ -436,72 +227,10 @@ static inline void hb_huff_free(HuffTable *h) {
 		free(h->vals);
 		h->vals = NULL;
 	}
-	if (h->fast) {
-		free(h->fast);
-		h->fast = NULL;
-		h->fast_bits = 0;
-		h->fast_size = 0;
-	}
 	memset(h, 0, sizeof(*h));
 }
 
-/* Decode symbol: try fast lookup first (if present) then fallback to progressive decode */
-static inline int hb_huff_decode_symbol(HuffTable *h, BitReader *br, int *sym) {
-	if (!h || !br || !sym)
-		return HB_ERR_BADARG;
-	if (h->num_vals == 0 || !h->vals)
-		return HB_ERR_FORMAT;
-	// Fast-path: if fast table exists and we have at least 1 bit (we will request up to fast_bits)
-#if HB_FAST_LOOKUP_BITS > 0
-	int need = h->fast_bits;
-	int r = br_ensure_bits(br, need);
-	if (r == HB_OK) {
-		int shift = br->bits_in_buf - need;
-		uint32_t prefix = (br->bitbuf >> shift) & ((1u << need) - 1u);
-		int32_t packed = h->fast[prefix];
-		if (packed != -1) {
-			int len = (packed >> 24) & 0xFF;
-			int val = packed & 0xFF;
-			// consume 'len' bits
-			br->bits_in_buf -= len;
-			if (br->bits_in_buf == 0)
-				br->bitbuf = 0;
-			else
-				br->bitbuf &= ((1u << br->bits_in_buf) - 1u);
-			*sym = val;
-			return HB_OK;
-		}
-		// else fallthrough to progressive path (do not consume bits)
-#else
-	// r can be HB_ERR_EOF or HB_ERR_MARKER -> return it
-	return r;
-#endif
-	}
-
-	// Progressive decode: read bit-by-bit and test ranges (existing implementation)
-	uint32_t code = 0;
-	for (int L = 1; L <= 16; ++L) {
-		int bit;
-		int r = br_get_bit(br, &bit);
-		if (r != HB_OK)
-			return r;
-		code = (code << 1) | (uint32_t)bit;
-		uint16_t minc = h->min_code[L];
-		if (minc == 0xFFFF)
-			continue;
-		uint16_t maxc = h->max_code[L];
-		if (code >= minc && code <= maxc) {
-			int index = h->val_ptr[L] + (int)(code - minc);
-			if (index < 0 || index >= h->num_vals)
-				return HB_ERR_FORMAT;
-			*sym = (int)h->vals[index];
-			return HB_OK;
-		}
-	}
-	return HB_ERR_FORMAT;
-}
-
-/* Utility: free allocated frame/scan arrays + HuffTables + output */
+/* Utility: free allocated frame/scan arrays + HuffTables */
 static void decoder_free(Decoder *d) {
 	if (!d)
 		return;
@@ -516,10 +245,6 @@ static void decoder_free(Decoder *d) {
 	for (int t = 0; t < 4; ++t)
 		for (int c = 0; c < 2; ++c)
 			hb_huff_free(&d->huffTables[t][c]);
-	if (d->output) {
-		free(d->output);
-		d->output = NULL;
-	}
 }
 
 /* Read frame (SOF) - simplified: allocate components array sized by numComp */
@@ -587,118 +312,185 @@ static int skip_segment(DataStream *ds) {
 	return 0;
 }
 
-// JPEG sign-extend helper
-static inline int jpeg_extend(uint32_t v, int n) {
-	uint32_t half = 1u << (n - 1);
-	if (v < half) {
-		return (int)v - (int)(2 * half) + 1; // v + ((-1) << n) + 1 without shifting a negative value
-	}
-	return (int)v;
-}
+// Entropy-coded data with the stuffed zeros removed, then zero padding.
+typedef struct {
+	uint8_t *bytes;
+	size_t numBits;
+	bool isMarker;  // the data stop at a marker, not at the end of the file
+	bool heapAlloc; // true if bytes was malloc'd (false when using caller's stack buffer)
+} ScanBits;
 
-static inline int getn_with_special(Decoder *d, int pred, int n, int *out) {
-	if (n == 0) {
-		if (out)
-			*out = 0;
-		return HB_OK;
-	}
-	if (n < 0 || n > 16)
-		return HB_ERR_BADARG;
-	if (n == 16) {
-		// original behavior: depending on sign of predictor
-		if (pred >= 0) {
-			if (out)
-				*out = -32768;
-			return HB_OK;
-		} else {
-			if (out)
-				*out = 32768;
-			return HB_OK;
+static bool openScan(ScanBits *s, const uint8_t *buf, size_t len, size_t start, size_t padding, uint8_t *stackBuf, size_t stackCap) {
+	const uint8_t *src = buf + (start < len ? start : len), *end = buf + len;
+	s->isMarker = false;
+	s->heapAlloc = false;
+	// Fast single-pass path into caller's stack buffer for small frames (handles multi-frame files too).
+	if (stackCap > padding) {
+		size_t cap = stackCap - padding;
+		const uint8_t *p = src;
+		uint8_t *dst = stackBuf;
+		size_t written = 0;
+		bool overflow = false;
+		while (p < end) {
+			size_t rem = (size_t)(end - p);
+			size_t room = cap - written;
+			size_t chunk = (rem < room) ? rem : room;
+			const uint8_t *ff = (const uint8_t *)memchr(p, 0xFF, chunk);
+			if (ff == NULL) {
+				if (rem > room) {
+					overflow = true;
+					break;
+				}
+				memcpy(dst, p, rem);
+				dst += rem;
+				break;
+			}
+			size_t n = (size_t)(ff - p);
+			if (ff + 1 >= end) {
+				memcpy(dst, p, n);
+				dst += n;
+				break;
+			}
+			if (ff[1] != 0) {
+				memcpy(dst, p, n);
+				dst += n;
+				s->isMarker = true;
+				break;
+			}
+			if (written + n + 1 > cap) {
+				overflow = true;
+				break;
+			}
+			memcpy(dst, p, n + 1);
+			dst += n + 1;
+			written += n + 1;
+			p = ff + 2;
+		}
+		if (!overflow) {
+			memset(dst, 0, padding);
+			s->bytes = stackBuf;
+			s->numBits = (size_t)(dst - stackBuf) * 8;
+			return true;
 		}
 	}
-	uint32_t v;
-	int r = br_get_bits(&d->br, n, &v);
-	if (r != HB_OK)
-		return r;
-	if (out)
-		*out = jpeg_extend(v, n);
-	return HB_OK;
+	const uint8_t *stop = src;
+	s->isMarker = false;
+	while ((stop = (const uint8_t *)memchr(stop, 0xFF, (size_t)(end - stop))) != NULL) {
+		if (stop + 1 >= end)
+			break;
+		if (stop[1] != 0) {
+			s->isMarker = true;
+			break;
+		}
+		stop += 2;
+	}
+	if (stop == NULL)
+		stop = end;
+	uint8_t *dst = s->bytes = (uint8_t *)malloc((size_t)(stop - src) + padding);
+	if (dst == NULL)
+		return false;
+	s->heapAlloc = true;
+	while (src < stop) {
+		const uint8_t *ff = (const uint8_t *)memchr(src, 0xFF, (size_t)(stop - src));
+		size_t n = (ff == NULL) ? (size_t)(stop - src) : (size_t)(ff + 1 - src);
+		memcpy(dst, src, n);
+		dst += n;
+		src += n + (ff != NULL);
+	}
+	memset(dst, 0, padding);
+	s->numBits = (size_t)(dst - s->bytes) * 8;
+	return true;
 }
 
-/* Previous samples helpers. Samples are unsigned (T.81 H.1): predictors 5-7 halve, so the sign matters.
-   They hold the point-transformed values; the caller shifts the finished image. */
-static inline int get_prevX(Decoder *d) {
-	if (d->xLoc > 0)
-		return d->output[d->yLoc * d->xDim + d->xLoc - 1];
-	if (d->yLoc > 0)
-		return d->output[(d->yLoc - 1) * d->xDim + d->xLoc];
-	return (1 << (d->precision - d->scan.al - 1));
-}
-static inline int get_prevY(Decoder *d) {
-	if (d->yLoc > 0)
-		return d->output[(d->yLoc - 1) * d->xDim + d->xLoc];
-	return get_prevX(d);
-}
-static inline int get_prevXY(Decoder *d) {
-	if (d->xLoc > 0 && d->yLoc > 0)
-		return d->output[(d->yLoc - 1) * d->xDim + d->xLoc - 1];
-	return get_prevY(d);
+static inline uint64_t be64(const uint8_t *p) {
+	return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+		   ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) | ((uint64_t)p[6] << 8) | p[7];
 }
 
-/* Single-component decode unit (DC lossless) */
-static inline int decode_unit(Decoder *d, int *pred) {
-	// predictor selection
-	switch (d->selection) {
-	case 2:
-		pred[0] = get_prevY(d);
-		break;
-	case 3:
-		pred[0] = get_prevXY(d);
-		break;
-	case 4:
-		pred[0] = get_prevX(d) + get_prevY(d) - get_prevXY(d);
-		break;
-	case 5:
-		pred[0] = get_prevX(d) + ((get_prevY(d) - get_prevXY(d)) >> 1);
-		break;
-	case 6:
-		pred[0] = get_prevY(d) + ((get_prevX(d) - get_prevXY(d)) >> 1);
-		break;
-	case 7:
-		pred[0] = (get_prevX(d) + get_prevY(d)) / 2;
-		break;
-	default:
-		pred[0] = get_prevX(d);
-		break;
-	}
-	// DC table index from scan component 0
-	int dcIndex = d->scan.components[0].dcTabSel;
-	HuffTable *ht = &d->huffTables[dcIndex][0]; // class 0 = DC
-	int sym;
-	int r = hb_huff_decode_symbol(ht, &d->br, &sym);
-	if (r != HB_OK) {
-		if (r == HB_ERR_MARKER) {
-			uint16_t m;
-			br_get_marker(&d->br, &m);
-			return 0xFF00 | (m & 0xFF);
+typedef struct {
+	const uint8_t *next;
+	uint64_t buf; // next bit is the top bit
+	int bits;	  // valid bits in buf
+} BitReader;
+
+static inline void refill(BitReader *b) { // to at least 56 bits
+	b->buf |= be64(b->next) >> b->bits;
+	b->next += (63 - b->bits) >> 3;
+	b->bits |= 56;
+}
+
+static inline void consume(BitReader *b, int n) {
+	b->buf <<= n;
+	b->bits -= n;
+}
+
+// Difference of n bits at the top of v (T.81 F.2.2.1 EXTEND): a leading 0 marks a negative value. n is 0..15
+static inline int extendBits(uint64_t v, int n) {
+	int64_t m = ~((int64_t)v >> 63); // -1 if negative
+	return (int)(((((v ^ m) >> 1) >> (63 - n)) ^ m) - m);
+}
+
+// Lookup entry for each kLookupBits prefix: code length + difference bits, code length << 8, difference bits << 16; 0 if the code is longer, unknown or special.
+static void buildLookup(const HuffTable *h, uint32_t lookup[1 << kLookupBits]) {
+	memset(lookup, 0, sizeof(uint32_t) << kLookupBits);
+	for (int L = 1; (L <= kLookupBits) && (h->num_vals > 0); ++L) {
+		if (h->min_code[L] == 0xFFFF)
+			continue;
+		for (int code = h->min_code[L]; code <= h->max_code[L] && code < (1 << L); ++code) {
+			uint32_t n = h->vals[h->val_ptr[L] + code - h->min_code[L]];
+			if (n > 15)
+				continue;
+			uint32_t *e = lookup + (code << (kLookupBits - L));
+			for (int i = 0; i < (1 << (kLookupBits - L)); ++i)
+				e[i] = (L + n) | (L << 8) | (n << 16);
 		}
-		return -1;
 	}
-	int diff;
-	r = getn_with_special(d, pred[0], sym, &diff);
-	if (r != HB_OK) {
-		if (r == HB_ERR_MARKER) {
-			uint16_t m;
-			br_get_marker(&d->br, &m);
-			return 0xFF00 | (m & 0xFF);
+}
+
+// 2-sample pre-decoded entry for each K-bit prefix (K <= 13): fits in uint32_t (16 KB for K=12).
+// Used for predictors 2..7 and high-entropy predictor 1. 0 = slow path.
+// Bits 0..4: totalBits (0..28), 5: isPair (0 or 1), 6..9: tailShift, 10..13: tailBits, 20..31: signed 12-bit d0.
+static inline int pair2TotalBits(uint32_t e) { return (int)(e & 0x1F); }
+static inline int pair2IsPair(uint32_t e) { return (int)((e >> 5) & 1); }
+static inline int pair2TailShift(uint32_t e) { return (int)((e >> 6) & 0xF); }
+static inline int pair2TailBits(uint32_t e) { return (int)((e >> 10) & 0xF); }
+static inline int pair2D0(uint32_t e) { return (int)((int32_t)e >> 20); }
+
+// 4-sample pre-decoded entry for each K-bit prefix (K <= 13): fits in uint64_t (32 KB for K=12).
+// Used for low/medium-entropy predictor 1. 0 = slow path.
+// Bits 0..4: totalBits (0..28), 5..6: count-1 (0..3), 7..10: tailShift, 11..14: tailBits,
+// 28..39 / 40..51 / 52..63: signed 12-bit prefix sums p0, p1, p2 (replicated into unused slots).
+static inline int multiTotalBits(uint64_t e) { return (int)(e & 0x1F); }
+static inline int multiCountM1(uint64_t e) { return (int)((e >> 5) & 3); }
+static inline int multiTailShift(uint64_t e) { return (int)((e >> 7) & 0xF); }
+static inline int multiTailBits(uint64_t e) { return (int)((e >> 11) & 0xF); }
+static inline int multiP0(uint64_t e) { return (int)((int64_t)(e << 24) >> 52); }
+static inline int multiP1(uint64_t e) { return (int)((int64_t)(e << 12) >> 52); }
+static inline int multiP2(uint64_t e) { return (int)((int64_t)e >> 52); }
+
+// Any sample, with `avail` bits left in the scan. Returns the bits used, HB_ERR_EOF if there are too few, HB_ERR_FORMAT if invalid.
+static int decodeSampleSlow(const HuffTable *h, uint64_t v, size_t avail, int *diff) {
+	if (h->num_vals == 0) // never defined
+		return HB_ERR_FORMAT;
+	for (int L = 1; L <= 16; ++L) {
+		if ((size_t)L > avail)
+			return HB_ERR_EOF;
+		int code = (int)(v >> (64 - L));
+		if ((h->min_code[L] == 0xFFFF) || (code < h->min_code[L]) || (code > h->max_code[L]))
+			continue;
+		int n = h->vals[h->val_ptr[L] + code - h->min_code[L]];
+		if (n > 16)
+			return HB_ERR_FORMAT;
+		if (n == 16) { // T.81 H.1.2.2: no bits follow
+			*diff = 32768;
+			return L;
 		}
-		return -1;
+		if ((size_t)(L + n) > avail)
+			return HB_ERR_EOF;
+		*diff = extendBits(v << L, n);
+		return L + n;
 	}
-	pred[0] += diff;
-	// store (clamp to 16-bit unsigned representation)
-	int v = pred[0] & 0xFFFF;
-	d->output[d->yLoc * d->xDim + d->xLoc] = (uint16_t)v;
-	return 0;
+	return HB_ERR_FORMAT;
 }
 
 /* helper: find scan component index that matches frame component id Ci, or -1 */
@@ -707,14 +499,6 @@ static inline int find_scan_comp_idx_for_component(Decoder *d, int comp_id) {
 		if (d->scan.components[s].scanCompSel == comp_id)
 			return s;
 	}
-	return -1;
-}
-
-/* helper: find index of first non-empty DC Huffman table (0..3) or -1 */
-static inline int first_nonempty_dctable(Decoder *d) {
-	for (int t = 0; t < 4; ++t)
-		if (d->huffTables[t][0].num_vals > 0)
-			return t;
 	return -1;
 }
 
@@ -729,6 +513,80 @@ static inline int is_sof(uint16_t marker) {
 }
 
 #ifdef __cplusplus
+}
+
+template <int K>
+static void buildPair2(const uint32_t lookup[1 << kLookupBits], uint32_t pairs[1 << K]) {
+	const uint32_t sz = 1u << K;
+	const uint32_t mask = sz - 1;
+	const int shiftToLut = K - kLookupBits;
+	for (uint32_t i = 0; i < sz; ++i) {
+		uint32_t f = lookup[i >> shiftToLut];
+		if (f == 0) {
+			pairs[i] = 0;
+			continue;
+		}
+		int tot = (int)(f & 0xFF);
+		int L = (int)((f >> 8) & 0xFF);
+		int n = (int)(f >> 16);
+		if (tot < K) {
+			uint32_t f2 = lookup[((i << tot) & mask) >> shiftToLut];
+			int L2 = (int)((f2 >> 8) & 0xFF);
+			if ((f2 != 0) && (tot + L2 <= K)) {
+				int d0 = extendBits((uint64_t)i << (64 - K + L), n);
+				int tot2 = (int)(f2 & 0xFF);
+				int n2 = (int)(f2 >> 16);
+				pairs[i] = (uint32_t)(tot + tot2) | (1u << 5) | ((uint32_t)(tot + L2) << 6) | ((uint32_t)n2 << 10) | ((uint32_t)(d0 & 0xFFF) << 20);
+				continue;
+			}
+		}
+		pairs[i] = (uint32_t)tot | ((uint32_t)L << 6) | ((uint32_t)n << 10);
+	}
+}
+
+template <int K>
+static void buildMulti(const uint32_t lookup[1 << kLookupBits], uint64_t multi[1 << K]) {
+	const uint32_t sz = 1u << K;
+	const uint32_t mask = sz - 1;
+	const int shiftToLut = K - kLookupBits;
+	for (uint32_t i = 0; i < sz; ++i) {
+		uint32_t f = lookup[i >> shiftToLut];
+		if (f == 0) {
+			multi[i] = 0;
+			continue;
+		}
+		int pos = 0, cnt = 0;
+		int d[3] = {0, 0, 0};
+		int tailShift = 0, tailN = 0;
+		for (;;) {
+			int tot = (int)(f & 0xFF);
+			int L = (int)((f >> 8) & 0xFF);
+			int n = (int)(f >> 16);
+			if ((cnt < 3) && (pos + tot < K)) {
+				int nextPos = pos + tot;
+				uint32_t fnext = lookup[((i << nextPos) & mask) >> shiftToLut];
+				int Lnext = (int)((fnext >> 8) & 0xFF);
+				if ((fnext != 0) && (nextPos + Lnext <= K)) {
+					int dv = extendBits((uint64_t)i << (64 - K + pos + L), n);
+					d[cnt] = (cnt > 0) ? (d[cnt - 1] + dv) : dv;
+					pos = nextPos;
+					cnt++;
+					f = fnext;
+					continue;
+				}
+			}
+			tailShift = pos + L;
+			tailN = n;
+			pos += tot;
+			int last = (cnt > 0) ? d[cnt - 1] : 0;
+			for (int k = cnt; k < 3; ++k)
+				d[k] = last;
+			cnt++;
+			break;
+		}
+		multi[i] = (uint64_t)pos | ((uint64_t)(cnt - 1) << 5) | ((uint64_t)tailShift << 7) | ((uint64_t)tailN << 11) |
+				   (((uint64_t)(d[0] & 0xFFF)) << 28) | (((uint64_t)(d[1] & 0xFFF)) << 40) | (((uint64_t)(d[2] & 0xFFF)) << 52);
+	}
 }
 #endif
 
