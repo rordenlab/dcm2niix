@@ -56,7 +56,7 @@ extern "C" {
 #define kCPUsuf " " // unknown CPU
 #endif
 
-#define kDCMdate "v1.0.20261219"
+#define kDCMdate "v1.0.20261224"
 #define kDCMvers kDCMdate " " kJP2suf kTurbosuf kLSsuf kCCsuf kCPUsuf
 
 static const int kMaxEPI3D = 1024; // maximum number of EPI images in Siemens Mosaic
@@ -423,8 +423,8 @@ int headerDcm2Nii(struct TDICOMdata d, struct nifti_1_header *h, bool isComputeS
 bool isEncapsulatedNative(const char *transferSyntax); // native samples in encapsulated frames: compressionScheme stays kCompressNone
 bool nii_readEncapsulatedNative(const char *fname, const struct TDICOMdata *d, uint64_t frameBits, int nFrames, unsigned char *out); // in nii_dicom_batch.cpp, which includes zlib
 unsigned char *nii_loadImgXL(char *imgname, struct nifti_1_header *hdr, struct TDICOMdata dcm, bool iVaries, int compressFlag, int isVerbose, struct TDTI4D *dti4D);
-// nii_decodeFrameRGBA / nii_decodeFrame: one tile's codestream (JPEG 2000, or JPEG-LS in
-// JPEGLS=1 builds) to RGBA8 or to samples (DICOM-WSI display; see nii_dicom.cpp).
+// nii_decodeFrameRGBA / nii_decodeFrame: one tile's codestream (JPEG 2000, lossless JPEG,
+// or JPEG-LS in JPEGLS=1 builds) to RGBA8 or to samples (DICOM-WSI display; see nii_dicom.cpp).
 // Layout is part of the WASM ABI (read as eight int32 from JS): append fields only.
 enum { kFrameOK = 0,
 	   kFrameDecodeError = 1,
@@ -434,6 +434,7 @@ enum { kFrameOK = 0,
 	   kFrameUnsupportedPhotometric = 5,
 	   kFrameUnsupportedSigned = 6,
 	   kFrameTooLarge = 7 };
+#define kFrameMaxTiles 1024 // JPEG 2000: OpenJPEG allocates about 13 KB per declared tile while reading the header
 #define kFrameMaxPixels ((uint64_t)1 << 22) // 2048x2048 (~64 MB peak decode, the per-worker budget); WSI tiles are 240-1024 px
 struct TFrameInfo {
 	int status, width, height, components, bitsStored, isSigned, mct, isYCbCr;

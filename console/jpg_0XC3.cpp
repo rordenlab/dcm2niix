@@ -71,7 +71,7 @@ static int decode_frame(Decoder *d, uint16_t *plane_out, int scan_idx) {
 // Core decoder operating on an already-loaded byte buffer. Caller owns `buf` and frees it on return.
 // Issue 1017: the buffer-based core lets multi-fragment encapsulated pixel data be reassembled in RAM (see dicom_fragments.cpp + decode_JPEG_SOF_0XC3_mem below) without round-tripping through a temp file.
 static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int skipBytes, bool verbose,
-												int *xDim, int *yDim, int *bits, int *frames, int diskBytes) {
+												int *xDim, int *yDim, int *bits, int *frames, int diskBytes, bool isStrict) {
 
 	/* Pre-declare and initialize to satisfy goto/fail uses */
 	const char *err = NULL;
@@ -208,6 +208,19 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 		goto done;
 	}
 	d.selection = d.scan.selection;
+	if (d.scan.al >= d.precision) {
+		err = "Invalid point transform";
+		goto done;
+	}
+	if (isStrict) {
+		bool isOK = (d.scan.numComp == d.numComp) && (d.selection >= 1) && (d.selection <= 7);
+		for (int i = 0; isOK && (d.numComp > 1) && (i < d.numComp); i++)
+			isOK = d.scan.components[i].scanCompSel == d.frame.components[i + 1].id;
+		if (!isOK) {
+			err = "Unsupported scan (predictor or components)";
+			goto done;
+		}
+	}
 	/* sanity: at least one DC huff table must be present */
 	lnHufTables = 0;
 	for (int t = 0; t < 4; ++t)
@@ -227,7 +240,7 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 		goto done;
 	}
 
-	midpoint = (uint16_t)(1 << (d.precision - 1));
+	midpoint = (uint16_t)(1 << (d.precision - d.scan.al - 1));
 	for (size_t i = 0; i < total_samples; ++i)
 		all_output[i] = midpoint;
 
@@ -292,12 +305,12 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 					int r = decode_unit(&d, &pred_vals[p]);
 					/* restore */
 					d.scan.components[0] = saved0;
-					if (r >= 0xFF00) {
+					if (r >= 0xFF00 && !isStrict) {
 						goto decode_done;
 						// err = "Marker encountered during decode";
 						// goto done;
 					}
-					if (r < 0) {
+					if (r != 0) {
 						err = "Decode interleaved failed";
 						goto done;
 					}
@@ -336,15 +349,27 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 			if (used_temporary_component0) {
 				d.scan.components[0] = saved0;
 			}
-			if (r >= 0xFF00)
+			if (r >= 0xFF00 && !isStrict)
 				break;
-			if (r < 0) {
+			if (r != 0) {
 				err = "Decode planar failed";
 				goto done;
 			}
 		}
 	}
+	if (isStrict) {
+		uint16_t used = 0;
+		for (size_t i = 0; i < total_samples; ++i)
+			used |= all_output[i];
+		if (used >> (d.precision - d.scan.al)) {
+			err = "Sample exceeds the precision";
+			goto done;
+		}
+	}
 decode_done:
+	if (d.scan.al > 0) // point transform (T.81 H.2.1): scale the finished samples, never the predictions
+		for (size_t i = 0; i < total_samples; ++i)
+			all_output[i] <<= d.scan.al;
 	/* Build final output */
 	bytes_per_sample = (d.precision <= 8) ? 1 : 2;
 	bytes_per_pixel = (size_t)bytes_per_sample * (size_t)d.numComp;
@@ -454,13 +479,13 @@ unsigned char *decode_JPEG_SOF_0XC3(const char *fn, int skipBytes, bool verbose,
 		return NULL;
 	}
 	fclose(f);
-	unsigned char *out = decode_JPEG_SOF_0XC3_core(buf, flen, skipBytes, verbose, xDim, yDim, bits, frames, diskBytes);
+	unsigned char *out = decode_JPEG_SOF_0XC3_core(buf, flen, skipBytes, verbose, xDim, yDim, bits, frames, diskBytes, false);
 	free(buf);
 	return out;
 }
 
 // Buffer-based public entry (issue 1017). Caller owns `buf` and frees it on return.
 unsigned char *decode_JPEG_SOF_0XC3_mem(uint8_t *buf, size_t flen, int skipBytes, bool verbose,
-										int *xDim, int *yDim, int *bits, int *frames, int diskBytes) {
-	return decode_JPEG_SOF_0XC3_core(buf, flen, skipBytes, verbose, xDim, yDim, bits, frames, diskBytes);
+										int *xDim, int *yDim, int *bits, int *frames, int diskBytes, bool isStrict) {
+	return decode_JPEG_SOF_0XC3_core(buf, flen, skipBytes, verbose, xDim, yDim, bits, frames, diskBytes, isStrict);
 }

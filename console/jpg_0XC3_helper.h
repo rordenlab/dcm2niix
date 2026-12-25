@@ -276,6 +276,8 @@ static inline int br_read16_be(BitReader *br, uint16_t *out16) {
    Keeps the same t/c mapping as earlier code: low nibble = table id (t), high nibble = class (c). */
 static inline int read_DHT_and_build(DataStream *ds, HuffTable out[4][2]) {
 	uint16_t len = ds_get16(ds);
+	if (len < 2 || (size_t)(len - 2) > ds->len - ds->idx)
+		return -1; // reads past the end return 0, so a bad length would loop (forever for 0 or 1)
 	size_t start = ds->idx;
 	while ((ds->idx - start) < (len - 2)) {
 		int temp = ds_get8(ds);
@@ -302,6 +304,7 @@ static inline int read_DHT_and_build(DataStream *ds, HuffTable out[4][2]) {
 				for (int j = 0; j < counts16[i]; ++j)
 					vals[p++] = ds_get8(ds);
 		}
+		hb_huff_free(&out[t][c]); // a later DHT may redefine a table
 		// hb_huff_build_from_dht_block expects a 16-byte counts array and vals
 		int rc = hb_huff_build_from_dht_block(&out[t][c], counts16, vals, total);
 		if (vals) {
@@ -622,22 +625,23 @@ static inline int getn_with_special(Decoder *d, int pred, int n, int *out) {
 	return HB_OK;
 }
 
-/* Previous samples helpers (same logic, compact) */
+/* Previous samples helpers. Samples are unsigned (T.81 H.1): predictors 5-7 halve, so the sign matters.
+   They hold the point-transformed values; the caller shifts the finished image. */
 static inline int get_prevX(Decoder *d) {
 	if (d->xLoc > 0)
-		return (int16_t)d->output[d->yLoc * d->xDim + d->xLoc - 1];
+		return d->output[d->yLoc * d->xDim + d->xLoc - 1];
 	if (d->yLoc > 0)
-		return (int16_t)d->output[(d->yLoc - 1) * d->xDim + d->xLoc];
-	return (1 << (d->precision - 1));
+		return d->output[(d->yLoc - 1) * d->xDim + d->xLoc];
+	return (1 << (d->precision - d->scan.al - 1));
 }
 static inline int get_prevY(Decoder *d) {
 	if (d->yLoc > 0)
-		return (int16_t)d->output[(d->yLoc - 1) * d->xDim + d->xLoc];
+		return d->output[(d->yLoc - 1) * d->xDim + d->xLoc];
 	return get_prevX(d);
 }
 static inline int get_prevXY(Decoder *d) {
 	if (d->xLoc > 0 && d->yLoc > 0)
-		return (int16_t)d->output[(d->yLoc - 1) * d->xDim + d->xLoc - 1];
+		return d->output[(d->yLoc - 1) * d->xDim + d->xLoc - 1];
 	return get_prevY(d);
 }
 
@@ -691,8 +695,6 @@ static inline int decode_unit(Decoder *d, int *pred) {
 		return -1;
 	}
 	pred[0] += diff;
-	if (d->scan.al > 0)
-		pred[0] >>= d->scan.al;
 	// store (clamp to 16-bit unsigned representation)
 	int v = pred[0] & 0xFFFF;
 	d->output[d->yLoc * d->xDim + d->xLoc] = (uint16_t)v;

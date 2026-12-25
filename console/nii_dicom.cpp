@@ -64,9 +64,9 @@ static inline uint8_t clamp255(int x) {
 
 unsigned char *nii_ybr2rgb(unsigned char *bImg, struct nifti_1_header *hdr);
 
-// DICOM-WSI frame output (nii_decodeFrameRGBA, nii_decodeFrame), shared by the JPEG 2000 and
-// JPEG-LS frame decoders. Component k of pixel i is c[k][i * STEP]; samples are unsigned and
-// within bitsStored (both codecs clamp their reconstruction).
+// DICOM-WSI frame output (nii_decodeFrameRGBA, nii_decodeFrame), shared by the JPEG 2000,
+// JPEG-LS and lossless JPEG frame decoders. Component k of pixel i is c[k][i * STEP]; samples are
+// unsigned and within bitsStored (the first two codecs clamp, lossless JPEG refuses the frame).
 
 // 8-bit samples to RGBA8 (NOUT 4, alpha opaque), RGB8 (NOUT 3) or gray (NOUT 1).
 template <typename T, int STEP, int NOUT>
@@ -379,6 +379,73 @@ opj_stream_t *opj_stream_create_buffer_stream(BufInfo *p_file, OPJ_UINT32 p_size
 	return l_stream;
 } // opj_stream_create_buffer_stream()
 
+static uint32_t be32(const unsigned char *p) {
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+// Tile checks OpenJPEG lacks: opj_read_header allocates for every tile the header declares, and
+// opj_decode succeeds, leaving gaps, when some lack tile-parts. Before opj_read_header.
+// maxTiles: at most 65535, the format's limit.
+static int j2kTilesAdmit(const unsigned char *d, size_t len, uint32_t maxTiles) {
+	if ((d[0] != 0xFF) || (d[1] != 0x4F)) { // JP2: walk the boxes to the codestream
+		for (;;) {
+			if (len < 16)
+				return kFrameDecodeError;
+			bool isXL = (be32(d) == 1);
+			size_t hdr = isXL ? 16 : 8, box = isXL ? be32(d + 12) : be32(d);
+			if (isXL && (be32(d + 8) != 0))
+				return kFrameDecodeError;
+			if (memcmp(d + 4, "jp2c", 4) == 0) {
+				d += hdr;
+				len -= hdr;
+				break;
+			}
+			if ((box < hdr) || (box > len))
+				return kFrameDecodeError;
+			d += box;
+			len -= box;
+		}
+	}
+	if ((len < 42) || (be32(d) != 0xFF4FFF51)) // SOC, then image and tile size (T.800 A.5.1)
+		return kFrameDecodeError;
+	uint32_t x1 = be32(d + 8), y1 = be32(d + 12), tw = be32(d + 24), th = be32(d + 28), tx0 = be32(d + 32), ty0 = be32(d + 36);
+	if ((tw == 0) || (th == 0) || (x1 <= tx0) || (y1 <= ty0))
+		return kFrameDecodeError;
+	uint64_t nTiles = (uint64_t)((x1 - tx0 - 1) / tw + 1) * ((y1 - ty0 - 1) / th + 1);
+	uint32_t comps = (d[40] << 8) | d[41];
+	if ((nTiles > maxTiles) || (nTiles * comps > 3 * maxTiles)) // the allocation is per tile and component
+		return kFrameTooLarge;
+	size_t i = 2;
+	while ((i + 4 <= len) && (d[i] == 0xFF) && (d[i + 1] != 0x90)) // main header, up to the first SOT
+		i += ((d[i + 1] & 0xF0) == 0x30) ? 2 : 2 + (size_t)((d[i + 2] << 8) | d[i + 3]); // FF30-FF3F have no length
+	struct TTile {
+		unsigned char parts, declared, hasData;
+	} *tiles = (struct TTile *)calloc((size_t)nTiles, sizeof(struct TTile));
+	if (tiles == NULL)
+		return kFrameTooLarge;
+	while ((i + 12 <= len) && (d[i] == 0xFF) && (d[i + 1] == 0x90)) { // tile-parts
+		uint32_t tile = (d[i + 4] << 8) | d[i + 5], partLen = be32(d + i + 6);
+		if (tile < nTiles) {
+			tiles[tile].parts = d[i + 10] + 1;
+			if (d[i + 11] != 0) // 0: count not given in this part
+				tiles[tile].declared = d[i + 11];
+			if ((partLen == 0) || (partLen > 14)) // 14: SOT and SOD only
+				tiles[tile].hasData = 1;
+		}
+		if (partLen == 12) // SOD not counted: OpenJPEG accepts this
+			partLen = 14;
+		if ((partLen < 14) || (partLen > len - i)) // 0: the last tile-part
+			break;
+		i += partLen;
+	}
+	int status = kFrameOK;
+	for (size_t k = 0; k < nTiles; k++)
+		if (!tiles[k].hasData || (tiles[k].parts < tiles[k].declared))
+			status = kFrameDecodeError;
+	free(tiles);
+	return status;
+}
+
 unsigned char *nii_loadImgCoreOpenJPEG(char *imgname, struct nifti_1_header hdr, struct TDICOMdata dcm, int compressFlag) {
 	// OpenJPEG library is not well documented and has changed between versions
 	// Since the JPEG is embedded in a DICOM we need to skip bytes at the start of the file
@@ -415,6 +482,11 @@ unsigned char *nii_loadImgCoreOpenJPEG(char *imgname, struct nifti_1_header hdr,
 			free(data);
 			return NULL;
 		}
+	}
+	if (j2kTilesAdmit(data, size, 65535) != kFrameOK) {
+		printError("JPEG2000 image is damaged or has missing tiles %s\n", imgname);
+		free(data);
+		return NULL;
 	}
 	OPJ_CODEC_FORMAT format = OPJ_CODEC_JP2;
 	// DICOM JPEG2k is SUPPOSED to start with codestream, but some vendors include a header
@@ -520,6 +592,11 @@ static void *j2kFrameOutput(opj_image_t *image, const char *pi, int bitsStored, 
 
 // One JPEG 2000 frame (J2K codestream or JP2) for decodeFrame.
 static void *decodeJ2KFrame(const unsigned char *data, size_t len, const char *photometric, int bitsStored, struct TFrameInfo *info, bool rgba) {
+	int tiles = j2kTilesAdmit(data, len, kFrameMaxTiles);
+	if (tiles != kFrameOK) {
+		info->status = tiles;
+		return NULL;
+	}
 	OPJ_CODEC_FORMAT format = ((data[0] == 0xFF) && (data[1] == 0x4F)) ? OPJ_CODEC_J2K : OPJ_CODEC_JP2;
 	BufInfo dx;
 	dx.buf = (unsigned char *)data; // read-only: the stream never writes or frees it
@@ -4389,7 +4466,7 @@ unsigned char *nii_loadImgJPEGC3(char *imgname, struct nifti_1_header hdr, struc
 				continue;
 			if (frame >= nFrames)
 				break;
-			ret = decode_JPEG_SOF_0XC3_mem(fragBuf, fragBufLen, (int)i, false, &dimX, &dimY, &bits, &frames, 0);
+			ret = decode_JPEG_SOF_0XC3_mem(fragBuf, fragBufLen, (int)i, false, &dimX, &dimY, &bits, &frames, 0, false);
 			if (ret == NULL)
 				break;
 			if (!isJPEGC3SliceOK(dimX, dimY, bits, frames, 1, hdr)) {
@@ -4409,7 +4486,7 @@ unsigned char *nii_loadImgJPEGC3(char *imgname, struct nifti_1_header hdr, struc
 		return bImg;
 	}
 	if (fragBuf != NULL) {
-		ret = decode_JPEG_SOF_0XC3_mem(fragBuf, fragBufLen, 0, isVerbose, &dimX, &dimY, &bits, &frames, 0);
+		ret = decode_JPEG_SOF_0XC3_mem(fragBuf, fragBufLen, 0, isVerbose, &dimX, &dimY, &bits, &frames, 0, false);
 		free(fragBuf);
 	} else {
 		ret = decode_JPEG_SOF_0XC3(imgname, dcm.imageStart, isVerbose, &dimX, &dimY, &bits, &frames, 0);
@@ -4927,15 +5004,97 @@ static void *decodeJLSFrame(const unsigned char *data, size_t len, const char *p
 #endif // myEnableJPEGLS1
 #endif // JPEG-LS
 
-// One encapsulated frame (item payload, no item headers): JPEG 2000 (J2K or JP2) or JPEG-LS,
-// told apart by the leading marker. NULL with info->status set on failure.
+// The SOF3 (lossless Huffman JPEG) segment, from its length field, when it is the first frame
+// header; else NULL (JPEG-LS and lossy JPEG have other SOF markers). A Huffman segment must end
+// where its tables do: the decoder follows the tables, so it could otherwise reach another header.
+static const unsigned char *findSOF3(const unsigned char *data, size_t len) {
+	size_t i = 2; // after SOI
+	while ((i + 4 <= len) && (data[i] == 0xFF)) {
+		size_t seg = ((size_t)data[i + 2] << 8) | data[i + 3];
+		if (data[i + 1] == 0xC3)
+			return ((seg >= 8) && (seg <= len - i - 2)) ? data + i + 2 : NULL;
+		bool isTable = (data[i + 1] == 0xC4) || (data[i + 1] == 0xDB) || ((data[i + 1] >= 0xE0) && (data[i + 1] <= 0xEF)) || (data[i + 1] == 0xFE);
+		if (!isTable || (seg < 2) || (seg > len - i - 2))
+			return NULL;
+		if (data[i + 1] == 0xC4) {
+			size_t t = i + 4, end = i + 2 + seg;
+			while (t + 17 <= end) {
+				size_t n = 17;
+				for (int k = 1; k <= 16; k++)
+					n += data[t + k];
+				t += n;
+			}
+			if (t != end)
+				return NULL;
+		}
+		i += 2 + seg;
+	}
+	return NULL;
+}
+
+// One lossless JPEG frame (.4.57, .4.70) for decodeFrame; checked here, as the decoder allocates from the header.
+static void *decodeC3Frame(const unsigned char *data, size_t len, const unsigned char *sof, const char *pi, int bitsStored, struct TFrameInfo *info, bool rgba) {
+	int n = sof[7];
+	info->bitsStored = sof[2];
+	info->height = (sof[3] << 8) | sof[4];
+	info->width = (sof[5] << 8) | sof[6];
+	info->components = n;
+	if ((n != 1) && (n != 3)) {
+		info->status = kFrameUnsupportedComponents;
+		return NULL;
+	}
+	if ((info->bitsStored < 8) || (info->bitsStored > 16) || ((n == 3) && (info->bitsStored != 8))) {
+		info->status = kFrameUnsupportedPrecision;
+		return NULL;
+	}
+	size_t npix = (size_t)info->width * info->height;
+	if ((npix == 0) || (((sof[0] << 8) | sof[1]) != 8 + 3 * n))
+		return NULL;
+	if (npix > kFrameMaxPixels) {
+		info->status = kFrameTooLarge;
+		return NULL;
+	}
+	if ((n == 3) && ((sof[9] != 0x11) || (sof[12] != 0x11) || (sof[15] != 0x11))) { // the decoder reads one sample per component in turn
+		info->status = kFrameUnsupportedSubsampling;
+		return NULL;
+	}
+	info->isYCbCr = (n == 3) && (strncmp(pi, "YBR_FULL", 8) == 0);
+	if ((n == 3) && (strncmp(pi, "YBR", 3) == 0) && !info->isYCbCr) {
+		info->status = kFrameUnsupportedPhotometric;
+		return NULL;
+	}
+	int w = 0, h = 0, bits = 0, comps = 0;
+	unsigned char *raw = decode_JPEG_SOF_0XC3_mem((uint8_t *)data, len, 0, false, &w, &h, &bits, &comps, 0, true); // reads data only
+	if (raw == NULL)
+		return NULL;
+	if ((w != info->width) || (h != info->height) || (bits != info->bitsStored) || (comps != n)) {
+		free(raw);
+		return NULL;
+	}
+	void *out; // the decoder returns planes
+	if (bits > 8) {
+		const uint16_t *c[3] = {(const uint16_t *)raw, NULL, NULL};
+		out = frameOutput<uint16_t, 1>(c, pi, bitsStored, info, rgba);
+	} else {
+		const uint8_t *c[3] = {raw, raw + (n - 1) / 2 * npix, raw + (n - 1) * npix};
+		out = frameOutput<uint8_t, 1>(c, pi, bitsStored, info, rgba);
+	}
+	free(raw);
+	return out;
+}
+
+// One encapsulated frame (item payload, no item headers): JPEG 2000 (J2K or JP2), JPEG-LS or
+// lossless JPEG, told apart by their markers. NULL with info->status set on failure.
 static void *decodeFrame(const unsigned char *data, size_t len, const char *photometric, int bitsStored, struct TFrameInfo *info, bool rgba) {
 	memset(info, 0, sizeof(*info));
 	info->status = kFrameDecodeError;
 	if ((data == NULL) || (len < 4) || (len > 0x7FFFFFFF)) // OpenJPEG's buffer stream takes a 32-bit size
 		return NULL;
 	const char *pi = (photometric != NULL) ? photometric : "";
-	if ((data[0] == 0xFF) && (data[1] == 0xD8)) { // JPEG family SOI: JPEG-LS (baseline JPEG fails its header)
+	if ((data[0] == 0xFF) && (data[1] == 0xD8)) { // JPEG family SOI: lossless JPEG or JPEG-LS (baseline JPEG fails its header)
+		const unsigned char *sof3 = findSOF3(data, len);
+		if (sof3 != NULL)
+			return decodeC3Frame(data, len, sof3, pi, bitsStored, info, rgba);
 #if defined(myEnableJPEGLS)
 		return decodeJLSFrame(data, len, pi, bitsStored, info, rgba);
 #else
