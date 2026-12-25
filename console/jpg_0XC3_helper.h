@@ -22,7 +22,7 @@
 #define HB_ERR_NOMEM -4
 #define HB_ERR_FORMAT -5
 
-// Prefix lengths of the lookup tables. At most 13: two entries (13 + 15 bits each) must fit in one 56-bit refill.
+// Prefix lengths of the lookup tables. At most 13: two entries (13 + 15 bits each) must fit in one 56-bit refill. The multi tables need at least kLookupBits.
 #ifndef kLookupBits
 #define kLookupBits 10
 #endif

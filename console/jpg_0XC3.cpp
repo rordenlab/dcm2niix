@@ -104,7 +104,7 @@ static inline int predict(int a, int b, int c) {
 	}
 }
 
-// Fast 1-sample unrolled row decoder for cold high-entropy small frames (no pair/multi build cost).
+// One sample per lookup, for a plane without a pair or multi table (small or high-entropy uncached frames, planar RGB).
 template <int kPredictor>
 static int decodeRowSingle(const Planes *s, size_t y, BitReader *reader, size_t *numDecoded) {
 	BitReader b = *reader;
@@ -373,7 +373,7 @@ static int decodeRowMultiP1(const Planes *s, size_t y, BitReader *reader, size_t
 	return HB_OK;
 }
 
-// Decode one row of kComps interleaved planes (used for 3-component RGB and exact checked retries).
+// Decode one row of kComps interleaved planes (interleaved RGB, and the exact checked retry of any row).
 template <int kPredictor, int kComps, bool kIsChecked>
 static int decodeRow(const Planes *s, size_t y, BitReader *reader, const ScanBits *scan, size_t *numDecoded) {
 	BitReader b = *reader;
@@ -654,6 +654,10 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 		goto done;
 	}
 	npix = (size_t)d.xDim * (size_t)d.yDim;
+	if (npix > SIZE_MAX / sizeof(uint16_t) / d.numComp) { // 32-bit size_t (WASM)
+		err = "Image too large";
+		goto done;
+	}
 	total_samples = npix * (size_t)d.numComp;
 	all_output = (uint16_t *)malloc(total_samples ? total_samples * sizeof(uint16_t) : 1);
 	// a row may be decoded past the end of the data (at most 31 bits a sample) before that is noticed
@@ -698,7 +702,7 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 		planes.plane[c] = all_output + c * npix;
 	}
 	if ((d.numComp == 1) && (planes.height > 0)) {
-		static thread_local MultiCache g_cache;
+		static thread_local MultiCache g_cache; // outlives the frame: whatever changes the tables must be in the findMultiCache key
 		bool isP1 = (d.selection == 1 || d.selection < 1 || d.selection > 7);
 		bool isLowEntropy = (scan.numBits <= npix * 7); // <= 7 bits/sample: multi-sample lookups repay table cost
 		int largeMode = (isP1 && isLowEntropy) ? kModeMulti12 : kModePair12;
