@@ -16,8 +16,8 @@
 #include <string.h>
 
 #define RETURN_PLANAR_DEFAULT 1
-#define kMinLargeMultiPixels 8192 // smaller cold frames skip the 12-bit cached table
-#define kCacheSlots 2             // 2 x 36 KB = 72 KB per thread for repeated DHTs across slices/frames
+#define kMinLargeMultiPixels 8192 // smaller frames use 10-bit tables
+#define kCacheSlots 2             // 37 KB each, per thread
 
 enum { kModeSingle = 0, kModePair10 = 1, kModePair12 = 2, kModeMulti10 = 3, kModeMulti12 = 4 };
 
@@ -35,51 +35,45 @@ typedef struct {
 typedef struct {
 	uint16_t min_code[17], max_code[17];
 	uint8_t vals[32];
-	int num_vals;
-	int mode; // kModePair12 or kModeMulti12
+	int num_vals; // 0 if not reusable
+	int mode;
 	uint32_t lookup[1 << kLookupBits];
 	union {
 		uint32_t pair2[1 << kMultiBits];
 		uint64_t multi[1 << kMultiBits];
-	} tbl;
-	bool valid;
-} MultiCacheEntry;
+	};
+} TableCacheEntry;
 
-typedef struct {
-	MultiCacheEntry slots[kCacheSlots];
-	int next;
-} MultiCache;
-
-static MultiCacheEntry *findMultiCache(MultiCache *cache, const HuffTable *h, int mode) {
-	if ((h->num_vals > 0) && (h->num_vals <= 32)) {
-		for (int i = 0; i < kCacheSlots; ++i) {
-			MultiCacheEntry *c = &cache->slots[i];
-			if (c->valid && (c->num_vals == h->num_vals) && (c->mode == mode) &&
-				(memcmp(c->min_code, h->min_code, sizeof(h->min_code)) == 0) &&
-				(memcmp(c->max_code, h->max_code, sizeof(h->max_code)) == 0) &&
-				(memcmp(c->vals, h->vals, (size_t)h->num_vals) == 0))
-				return c;
-		}
+// Tables of h for mode. Consecutive frames often repeat a DHT. The slots outlive the frame: whatever changes the tables must be compared here.
+static const TableCacheEntry *getTables(const HuffTable *h, int mode) {
+	static thread_local TableCacheEntry slots[kCacheSlots];
+	static thread_local int next = 0;
+	const bool isReusable = (h->num_vals > 0) && (h->num_vals <= 32);
+	for (int i = 0; isReusable && (i < kCacheSlots); ++i) {
+		const TableCacheEntry *c = &slots[i];
+		if ((c->num_vals == h->num_vals) && (c->mode == mode) &&
+			(memcmp(c->min_code, h->min_code, sizeof(h->min_code)) == 0) &&
+			(memcmp(c->max_code, h->max_code, sizeof(h->max_code)) == 0) &&
+			(memcmp(c->vals, h->vals, (size_t)h->num_vals) == 0))
+			return c;
 	}
-	return NULL;
-}
-
-static MultiCacheEntry *insertMultiCache(MultiCache *cache, const HuffTable *h, int mode) {
-	if ((h->num_vals <= 0) || (h->num_vals > 32))
-		return NULL;
-	MultiCacheEntry *c = &cache->slots[cache->next];
-	cache->next = (cache->next + 1) % kCacheSlots;
-	c->num_vals = h->num_vals;
+	TableCacheEntry *c = &slots[next];
+	next = (next + 1) % kCacheSlots;
+	c->num_vals = isReusable ? h->num_vals : 0;
 	c->mode = mode;
 	memcpy(c->min_code, h->min_code, sizeof(h->min_code));
 	memcpy(c->max_code, h->max_code, sizeof(h->max_code));
-	memcpy(c->vals, h->vals, (size_t)h->num_vals);
+	if (isReusable) // vals is NULL for an undefined table
+		memcpy(c->vals, h->vals, (size_t)h->num_vals);
 	buildLookup(h, c->lookup);
 	if (mode == kModeMulti12)
-		buildMulti<kMultiBits>(c->lookup, c->tbl.multi);
-	else
-		buildPair2<kMultiBits>(c->lookup, c->tbl.pair2);
-	c->valid = true;
+		buildMulti<kMultiBits>(c->lookup, c->multi);
+	else if (mode == kModeMulti10)
+		buildMulti<kSmallMultiBits>(c->lookup, c->multi);
+	else if (mode == kModePair12)
+		buildPair2<kMultiBits>(c->lookup, c->pair2);
+	else if (mode == kModePair10)
+		buildPair2<kSmallMultiBits>(c->lookup, c->pair2);
 	return c;
 }
 
@@ -104,273 +98,120 @@ static inline int predict(int a, int b, int c) {
 	}
 }
 
-// One sample per lookup, for a plane without a pair or multi table (small or high-entropy uncached frames, planar RGB).
 template <int kPredictor>
-static int decodeRowSingle(const Planes *s, size_t y, BitReader *reader, size_t *numDecoded) {
-	BitReader b = *reader;
-	uint16_t *out = s->plane[0] + y * s->width;
-	const bool isAbove = (kPredictor != 1) && (y > 0);
-	const uint16_t *up = isAbove ? (out - s->width) : NULL;
-	const uint32_t *lookup = s->lookup[0];
-	const HuffTable *huff = s->huff[0];
-	size_t width = s->width;
-
-	refill(&b);
-	int a = (y > 0) ? *(out - width) : s->start;
-	{
-		uint32_t e = lookup[b.buf >> (64 - kLookupBits)];
-		int diff;
-		if (e != 0) {
-			diff = extendBits(b.buf << ((e >> 8) & 0xFF), e >> 16);
-			consume(&b, e & 0xFF);
-		} else {
-			int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-			if (n < 0) {
-				*numDecoded = 0;
-				return n;
-			}
-			consume(&b, n);
-		}
-		a = (uint16_t)(a + diff);
-		out[0] = (uint16_t)a;
-	}
-	size_t x = 1;
-	for (; x + 1 < width; x += 2) {
-		refill(&b);
-		for (int i = 0; i < 2; ++i) {
-			size_t xi = x + (size_t)i;
-			uint32_t e = lookup[b.buf >> (64 - kLookupBits)];
-			int diff;
-			if (e != 0) {
-				diff = extendBits(b.buf << ((e >> 8) & 0xFF), e >> 16);
-				consume(&b, e & 0xFF);
-			} else {
-				refill(&b);
-				int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-				if (n < 0) {
-					*numDecoded = xi;
-					return n;
-				}
-				consume(&b, n);
-				refill(&b);
-			}
-			int pred = isAbove ? predict<kPredictor>(a, up[xi], up[xi - 1]) : a;
-			a = (uint16_t)(pred + diff);
-			out[xi] = (uint16_t)a;
-		}
-	}
-	if (x < width) {
-		refill(&b);
-		uint32_t e = lookup[b.buf >> (64 - kLookupBits)];
-		int diff;
-		if (e != 0) {
-			diff = extendBits(b.buf << ((e >> 8) & 0xFF), e >> 16);
-			consume(&b, e & 0xFF);
-		} else {
-			int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-			if (n < 0) {
-				*numDecoded = x;
-				return n;
-			}
-			consume(&b, n);
-		}
-		int pred = isAbove ? predict<kPredictor>(a, up[x], up[x - 1]) : a;
-		a = (uint16_t)(pred + diff);
-		out[x] = (uint16_t)a;
-	}
-	*reader = b;
-	*numDecoded = width;
-	return HB_OK;
+static inline int predictAt(int a, const uint16_t *up, size_t x) {
+	return (kPredictor == 1) ? a : predict<kPredictor>(a, up[x], up[x - 1]);
 }
 
-// Decode one row of a single plane using a K-bit 2-sample uint32_t table (predictors 2..7 and high-entropy P1).
-template <int K, int kPredictor>
-static int decodeRowPair2(const Planes *s, size_t y, BitReader *reader, size_t *numDecoded) {
-	BitReader b = *reader;
-	uint16_t *out = s->plane[0] + y * s->width;
-	const bool isAbove = (kPredictor != 1) && (y > 0);
-	const uint16_t *up = isAbove ? (out - s->width) : NULL;
-	const uint32_t *lookup = s->lookup[0];
-	const uint32_t *pair2 = s->pair2;
-	const HuffTable *huff = s->huff[0];
-	size_t width = s->width;
-
+// One sample; needs 25 valid bits. Returns the reader, with next NULL if the code is invalid.
+// By value: a pointer keeps the caller's reader in memory unless this is inlined (30% slower).
+static inline BitReader decodeSample(const Planes *s, int p, BitReader b, int *diff) {
+	uint32_t e = s->lookup[p][b.buf >> (64 - kLookupBits)];
+	if (e != 0) {
+		*diff = extendBits(b.buf << (e >> 8 & 0xFF), e >> 16);
+		consume(&b, e & 0xFF);
+		return b;
+	}
 	refill(&b);
-	int a = (y > 0) ? *(out - width) : s->start;
-	{
-		uint32_t e = lookup[b.buf >> (64 - kLookupBits)];
-		int diff;
-		if (e != 0) {
-			diff = extendBits(b.buf << ((e >> 8) & 0xFF), e >> 16);
-			consume(&b, e & 0xFF);
-		} else {
-			int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-			if (n < 0) {
-				*numDecoded = 0;
-				return n;
-			}
-			consume(&b, n);
-		}
-		a = (uint16_t)(a + diff);
-		out[0] = (uint16_t)a;
-	}
-
-	size_t x = 0;
-	while (x + 4 < width) {
-		refill(&b);
-		for (int i = 0; i < 2; ++i) {
-			uint32_t e = pair2[b.buf >> (64 - K)];
-			if (e == 0) {
-				refill(&b);
-				int diff;
-				int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-				if (n < 0) {
-					*numDecoded = x + 1;
-					return n;
-				}
-				consume(&b, n);
-				int pred = isAbove ? predict<kPredictor>(a, up[x + 1], up[x]) : a;
-				a = (uint16_t)(pred + diff);
-				out[++x] = (uint16_t)a;
-				break;
-			}
-			int tail = extendBits(b.buf << pair2TailShift(e), pair2TailBits(e));
-			consume(&b, pair2TotalBits(e));
-			int d0 = pair2D0(e);
-			int isP = pair2IsPair(e);
-			if (kPredictor == 1 || !isAbove) {
-				int a0 = (uint16_t)(a + d0);
-				out[x + 1] = (uint16_t)a0;
-				a = (uint16_t)(a0 + tail);
-				x += (size_t)(1 + isP);
-				out[x] = (uint16_t)a;
-			} else if (kPredictor == 6) {
-				int u0 = up[x], u1 = up[x + 1], u2 = up[x + 2];
-				int a0 = (uint16_t)((u1 + d0) + ((a - u0) >> 1));
-				out[x + 1] = (uint16_t)a0;
-				int a0t = a0 + tail;
-				int a1t = (u2 + tail) + ((a0 - u1) >> 1);
-				a = (uint16_t)(isP ? a1t : a0t);
-				x += (size_t)(1 + isP);
-				out[x] = (uint16_t)a;
-			} else {
-				int u0 = up[x], u1 = up[x + 1], u2 = up[x + 2];
-				int a0 = (uint16_t)(d0 + predict<kPredictor>(a, u1, u0));
-				out[x + 1] = (uint16_t)a0;
-				int a1 = (uint16_t)(predict<kPredictor>(a0, u2, u1));
-				a = (uint16_t)((isP ? a1 : a0) + tail);
-				x += (size_t)(1 + isP);
-				out[x] = (uint16_t)a;
-			}
-		}
-	}
-	while (x + 1 < width) {
-		refill(&b);
-		uint32_t e = lookup[b.buf >> (64 - kLookupBits)];
-		int diff;
-		if (e != 0) {
-			diff = extendBits(b.buf << ((e >> 8) & 0xFF), e >> 16);
-			consume(&b, e & 0xFF);
-		} else {
-			int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-			if (n < 0) {
-				*numDecoded = x + 1;
-				return n;
-			}
-			consume(&b, n);
-		}
-		int pred = isAbove ? predict<kPredictor>(a, up[x + 1], up[x]) : a;
-		a = (uint16_t)(pred + diff);
-		out[++x] = (uint16_t)a;
-	}
-	*reader = b;
-	*numDecoded = width;
-	return HB_OK;
+	int n = decodeSampleSlow(s->huff[p], b.buf, 64, diff);
+	if (n < 0)
+		b.next = NULL;
+	else
+		consume(&b, n);
+	return b;
 }
 
-// Decode one row of a single plane using a K-bit 4-sample uint64_t table (low/medium-entropy predictor 1).
+// Decode one row of a single plane with predictor 1, up to 4 samples per lookup.
 template <int K>
-static int decodeRowMultiP1(const Planes *s, size_t y, BitReader *reader, size_t *numDecoded) {
+static bool decodeRowMultiP1(const Planes *s, size_t y, BitReader *reader) {
 	BitReader b = *reader;
 	uint16_t *out = s->plane[0] + y * s->width;
-	const uint32_t *lookup = s->lookup[0];
 	const uint64_t *multi = s->multi;
-	const HuffTable *huff = s->huff[0];
-	size_t width = s->width;
-
-	refill(&b);
+	const size_t width = s->width;
 	int a = (y > 0) ? *(out - width) : s->start;
-	{
-		uint32_t e = lookup[b.buf >> (64 - kLookupBits)];
-		int diff;
-		if (e != 0) {
-			diff = extendBits(b.buf << ((e >> 8) & 0xFF), e >> 16);
-			consume(&b, e & 0xFF);
-		} else {
-			int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-			if (n < 0) {
-				*numDecoded = 0;
-				return n;
-			}
-			consume(&b, n);
-		}
-		a = (uint16_t)(a + diff);
-		out[0] = (uint16_t)a;
-	}
-
+	int diff;
 	size_t x = 0;
-	while (x + 8 < width) {
+	while (x + 8 <= width) {
 		refill(&b);
 		for (int i = 0; i < 2; ++i) {
 			uint64_t e = multi[b.buf >> (64 - K)];
 			if (e == 0) {
-				refill(&b);
-				int diff;
-				int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-				if (n < 0) {
-					*numDecoded = x + 1;
-					return n;
-				}
-				consume(&b, n);
-				a = (uint16_t)(a + diff);
-				out[++x] = (uint16_t)a;
+				b = decodeSample(s, 0, b, &diff);
+				if (b.next == NULL)
+					return false;
+				a = out[x++] = (uint16_t)(a + diff);
 				break;
 			}
 			int tail = extendBits(b.buf << multiTailShift(e), multiTailBits(e));
 			consume(&b, multiTotalBits(e));
-			int p0 = multiP0(e);
-			int p1 = multiP1(e);
-			int p2 = multiP2(e);
-			int cm1 = multiCountM1(e);
-			out[x + 1] = (uint16_t)(a + p0);
-			out[x + 2] = (uint16_t)(a + p1);
-			out[x + 3] = (uint16_t)(a + p2);
-			a = (uint16_t)(a + (p2 + tail));
-			x += (size_t)(cm1 + 1);
-			out[x] = (uint16_t)a;
+			out[x] = (uint16_t)(a + multiP0(e));
+			out[x + 1] = (uint16_t)(a + multiP1(e));
+			out[x + 2] = (uint16_t)(a + multiP2(e));
+			a = (uint16_t)(a + multiP2(e) + tail);
+			x += multiCountM1(e);
+			out[x++] = (uint16_t)a;
 		}
 	}
-	while (x + 1 < width) {
+	for (; x < width; ++x) {
 		refill(&b);
-		uint32_t e = lookup[b.buf >> (64 - kLookupBits)];
-		int diff;
-		if (e != 0) {
-			diff = extendBits(b.buf << ((e >> 8) & 0xFF), e >> 16);
-			consume(&b, e & 0xFF);
-		} else {
-			int n = decodeSampleSlow(huff, b.buf, 64, &diff);
-			if (n < 0) {
-				*numDecoded = x + 1;
-				return n;
-			}
-			consume(&b, n);
-		}
-		a = (uint16_t)(a + diff);
-		out[++x] = (uint16_t)a;
+		b = decodeSample(s, 0, b, &diff);
+		if (b.next == NULL)
+			return false;
+		a = out[x] = (uint16_t)(a + diff);
 	}
 	*reader = b;
-	*numDecoded = width;
-	return HB_OK;
+	return true;
+}
+
+// Decode one row of a single plane, up to 2 samples per lookup.
+template <int K, int kPredictor>
+static bool decodeRowPair2(const Planes *s, size_t y, BitReader *reader) {
+	BitReader b = *reader;
+	uint16_t *out = s->plane[0] + y * s->width;
+	const uint16_t *up = (y > 0) ? (out - s->width) : NULL; // not read by predictor 1
+	const uint32_t *pair2 = s->pair2;
+	const size_t width = s->width;
+	int diff;
+	refill(&b);
+	b = decodeSample(s, 0, b, &diff);
+	if (b.next == NULL)
+		return false;
+	int a = out[0] = (uint16_t)(((y > 0) ? up[0] : s->start) + diff);
+	size_t x = 1;
+	while (x + 4 <= width) {
+		refill(&b);
+		for (int i = 0; i < 2; ++i) {
+			uint32_t e = pair2[b.buf >> (64 - K)];
+			if (e == 0) {
+				b = decodeSample(s, 0, b, &diff);
+				if (b.next == NULL)
+					return false;
+				a = out[x] = (uint16_t)(predictAt<kPredictor>(a, up, x) + diff);
+				++x;
+				break;
+			}
+			int tail = extendBits(b.buf << pair2TailShift(e), pair2TailBits(e));
+			consume(&b, pair2TotalBits(e));
+			int a0 = out[x] = (uint16_t)(predictAt<kPredictor>(a, up, x) + pair2D0(e));
+			if (kPredictor == 1) // d0 is 0 if not a pair
+				a = (uint16_t)(a0 + tail);
+			else {
+				int a1 = predictAt<kPredictor>(a0, up, x + 1);
+				a = (uint16_t)((pair2IsPair(e) ? a1 : a0) + tail);
+			}
+			x += pair2IsPair(e);
+			out[x++] = (uint16_t)a;
+		}
+	}
+	for (; x < width; ++x) {
+		refill(&b);
+		b = decodeSample(s, 0, b, &diff);
+		if (b.next == NULL)
+			return false;
+		a = out[x] = (uint16_t)(predictAt<kPredictor>(a, up, x) + diff);
+	}
+	*reader = b;
+	return true;
 }
 
 // Decode one row of kComps interleaved planes (interleaved RGB, and the exact checked retry of any row).
@@ -420,28 +261,33 @@ static int decodeRow(const Planes *s, size_t y, BitReader *reader, const ScanBit
 	return HB_OK;
 }
 
+// False if a code is invalid; the caller checks for reading past the end of the scan.
+template <int kPredictor, int kComps>
+static bool decodeRowFast(const Planes *s, size_t y, BitReader *b, const ScanBits *scan) {
+	switch ((kComps == 1) ? s->mode : -1) {
+	case kModeMulti12:
+		return decodeRowMultiP1<kMultiBits>(s, y, b);
+	case kModeMulti10:
+		return decodeRowMultiP1<kSmallMultiBits>(s, y, b);
+	case kModePair12:
+		return decodeRowPair2<kMultiBits, kPredictor>(s, y, b);
+	case kModePair10:
+		return decodeRowPair2<kSmallMultiBits, kPredictor>(s, y, b);
+	default:
+		size_t n;
+		return decodeRow<kPredictor, kComps, false>(s, y, b, scan, &n) == HB_OK;
+	}
+}
+
 template <int kPredictor, int kComps>
 static int decodePlanes(const Planes *s, BitReader *reader, const ScanBits *scan, size_t *numDecoded) {
 	for (size_t y = 0; y < s->height; ++y) {
 		// the first row has no row above: every predictor becomes 1
 		BitReader b = *reader;
-		size_t n = 0;
-		int r;
-		if (kComps == 1) {
-			if ((s->mode == kModeMulti12) && (kPredictor == 1))
-				r = decodeRowMultiP1<kMultiBits>(s, y, &b, &n);
-			else if ((s->mode == kModeMulti10) && (kPredictor == 1))
-				r = decodeRowMultiP1<kSmallMultiBits>(s, y, &b, &n);
-			else if (s->mode == kModePair12)
-				r = (y > 0) ? decodeRowPair2<kMultiBits, kPredictor>(s, y, &b, &n) : decodeRowPair2<kMultiBits, 1>(s, y, &b, &n);
-			else if (s->mode == kModePair10)
-				r = (y > 0) ? decodeRowPair2<kSmallMultiBits, kPredictor>(s, y, &b, &n) : decodeRowPair2<kSmallMultiBits, 1>(s, y, &b, &n);
-			else
-				r = (y > 0) ? decodeRowSingle<kPredictor>(s, y, &b, &n) : decodeRowSingle<1>(s, y, &b, &n);
-		} else {
-			r = (y > 0) ? decodeRow<kPredictor, kComps, false>(s, y, &b, scan, &n) : decodeRow<1, kComps, false>(s, y, &b, scan, &n);
-		}
-		if ((r != HB_OK) || ((size_t)(b.next - scan->bytes) * 8 - b.bits > scan->numBits)) { // repeat to find where it fails
+		size_t n = s->width * kComps;
+		bool isOK = (y > 0) ? decodeRowFast<kPredictor, kComps>(s, y, &b, scan) : decodeRowFast<1, kComps>(s, y, &b, scan);
+		int r = HB_OK;
+		if (!isOK || ((size_t)(b.next - scan->bytes) * 8 - b.bits > scan->numBits)) { // repeat to find where it fails
 			b = *reader;
 			n = 0;
 			r = (y > 0) ? decodeRow<kPredictor, kComps, true>(s, y, &b, scan, &n) : decodeRow<1, kComps, true>(s, y, &b, scan, &n);
@@ -494,12 +340,7 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 	Planes planes;
 	BitReader reader;
 	ScanBits scan;
-	uint8_t stackScan[16384 + 2048];
 	uint32_t stackLookups[3][1 << kLookupBits];
-	union {
-		uint32_t pair2[1 << kSmallMultiBits];
-		uint64_t multi[1 << kSmallMultiBits];
-	} stackSmall;
 	uint16_t marker = 0;
 	bool do_interleaved = false;
 	int lnHufTables = 0;
@@ -661,7 +502,7 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 	total_samples = npix * (size_t)d.numComp;
 	all_output = (uint16_t *)malloc(total_samples ? total_samples * sizeof(uint16_t) : 1);
 	// a row may be decoded past the end of the data (at most 31 bits a sample) before that is noticed
-	if (!all_output || !openScan(&scan, d.ds.buf, d.ds.len, d.ds.idx, (size_t)d.xDim * d.numComp * 4 + 16, stackScan, sizeof(stackScan))) {
+	if (!all_output || !openScan(&scan, d.ds.buf, d.ds.len, d.ds.idx, (size_t)d.xDim * d.numComp * 4 + 16)) {
 		err = "Memory allocation failed";
 		goto done;
 	}
@@ -702,43 +543,20 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 		planes.plane[c] = all_output + c * npix;
 	}
 	if ((d.numComp == 1) && (planes.height > 0)) {
-		static thread_local MultiCache g_cache; // outlives the frame: whatever changes the tables must be in the findMultiCache key
-		bool isP1 = (d.selection == 1 || d.selection < 1 || d.selection > 7);
-		bool isLowEntropy = (scan.numBits <= npix * 7); // <= 7 bits/sample: multi-sample lookups repay table cost
-		int largeMode = (isP1 && isLowEntropy) ? kModeMulti12 : kModePair12;
-		MultiCacheEntry *ce = findMultiCache(&g_cache, planes.huff[0], largeMode);
-		if (!ce && (npix >= kMinLargeMultiPixels))
-			ce = insertMultiCache(&g_cache, planes.huff[0], largeMode);
-		if (ce) {
-			planes.lookup[0] = ce->lookup;
-			planes.mode = largeMode;
-			if (largeMode == kModeMulti12)
-				planes.multi = ce->tbl.multi;
-			else
-				planes.pair2 = ce->tbl.pair2;
-		} else {
-			buildLookup(planes.huff[0], stackLookups[0]);
-			planes.lookup[0] = stackLookups[0];
-			if (isLowEntropy && (npix >= 2048)) {
-				if (isP1) {
-					buildMulti<kSmallMultiBits>(stackLookups[0], stackSmall.multi);
-					planes.multi = stackSmall.multi;
-					planes.mode = kModeMulti10;
-				} else {
-					buildPair2<kSmallMultiBits>(stackLookups[0], stackSmall.pair2);
-					planes.pair2 = stackSmall.pair2;
-					planes.mode = kModePair10;
-				}
-			} else {
-				planes.mode = kModeSingle;
-			}
-		}
+		bool isMulti = (d.selection < 2 || d.selection > 7) && (scan.numBits <= npix * 7); // predictor 1, <= 7 bits/sample
+		if (npix >= kMinLargeMultiPixels)
+			planes.mode = isMulti ? kModeMulti12 : kModePair12;
+		else if ((npix >= 2048) && (scan.numBits <= npix * 7))
+			planes.mode = isMulti ? kModeMulti10 : kModePair10;
+		const TableCacheEntry *tables = getTables(planes.huff[0], planes.mode);
+		planes.lookup[0] = tables->lookup;
+		planes.multi = tables->multi;
+		planes.pair2 = tables->pair2;
 	} else {
 		for (int c = 0; c < d.numComp; ++c) {
 			buildLookup(planes.huff[c], stackLookups[c]);
 			planes.lookup[c] = stackLookups[c];
 		}
-		planes.mode = kModeSingle;
 	}
 	for (int pass = 0; pass < numPasses; ++pass) {
 		if (pass > 0) {
@@ -832,8 +650,7 @@ static unsigned char *decode_JPEG_SOF_0XC3_core(uint8_t *buf, size_t flen, int s
 	if (frames)
 		*frames = d.numComp;
 done:
-	if (scan.heapAlloc)
-		free(scan.bytes);
+	free(scan.bytes);
 	decoder_free(&d);
 	if (all_output) {
 		free(all_output);

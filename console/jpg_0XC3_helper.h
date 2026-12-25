@@ -23,15 +23,9 @@
 #define HB_ERR_FORMAT -5
 
 // Prefix lengths of the lookup tables. At most 13: two entries (13 + 15 bits each) must fit in one 56-bit refill. The multi tables need at least kLookupBits.
-#ifndef kLookupBits
 #define kLookupBits 10
-#endif
-#ifndef kMultiBits
 #define kMultiBits 12
-#endif
-#ifndef kSmallMultiBits
 #define kSmallMultiBits 10
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -316,65 +310,13 @@ static int skip_segment(DataStream *ds) {
 typedef struct {
 	uint8_t *bytes;
 	size_t numBits;
-	bool isMarker;  // the data stop at a marker, not at the end of the file
-	bool heapAlloc; // true if bytes was malloc'd (false when using caller's stack buffer)
+	bool isMarker; // the data stop at a marker, not at the end of the file
 } ScanBits;
 
-static bool openScan(ScanBits *s, const uint8_t *buf, size_t len, size_t start, size_t padding, uint8_t *stackBuf, size_t stackCap) {
+static bool openScan(ScanBits *s, const uint8_t *buf, size_t len, size_t start, size_t padding) {
 	const uint8_t *src = buf + (start < len ? start : len), *end = buf + len;
 	s->isMarker = false;
-	s->heapAlloc = false;
-	// Fast single-pass path into caller's stack buffer for small frames (handles multi-frame files too).
-	if (stackCap > padding) {
-		size_t cap = stackCap - padding;
-		const uint8_t *p = src;
-		uint8_t *dst = stackBuf;
-		size_t written = 0;
-		bool overflow = false;
-		while (p < end) {
-			size_t rem = (size_t)(end - p);
-			size_t room = cap - written;
-			size_t chunk = (rem < room) ? rem : room;
-			const uint8_t *ff = (const uint8_t *)memchr(p, 0xFF, chunk);
-			if (ff == NULL) {
-				if (rem > room) {
-					overflow = true;
-					break;
-				}
-				memcpy(dst, p, rem);
-				dst += rem;
-				break;
-			}
-			size_t n = (size_t)(ff - p);
-			if (ff + 1 >= end) {
-				memcpy(dst, p, n);
-				dst += n;
-				break;
-			}
-			if (ff[1] != 0) {
-				memcpy(dst, p, n);
-				dst += n;
-				s->isMarker = true;
-				break;
-			}
-			if (written + n + 1 > cap) {
-				overflow = true;
-				break;
-			}
-			memcpy(dst, p, n + 1);
-			dst += n + 1;
-			written += n + 1;
-			p = ff + 2;
-		}
-		if (!overflow) {
-			memset(dst, 0, padding);
-			s->bytes = stackBuf;
-			s->numBits = (size_t)(dst - stackBuf) * 8;
-			return true;
-		}
-	}
 	const uint8_t *stop = src;
-	s->isMarker = false;
 	while ((stop = (const uint8_t *)memchr(stop, 0xFF, (size_t)(end - stop))) != NULL) {
 		if (stop + 1 >= end)
 			break;
@@ -389,7 +331,6 @@ static bool openScan(ScanBits *s, const uint8_t *buf, size_t len, size_t start, 
 	uint8_t *dst = s->bytes = (uint8_t *)malloc((size_t)(stop - src) + padding);
 	if (dst == NULL)
 		return false;
-	s->heapAlloc = true;
 	while (src < stop) {
 		const uint8_t *ff = (const uint8_t *)memchr(src, 0xFF, (size_t)(stop - src));
 		size_t n = (ff == NULL) ? (size_t)(stop - src) : (size_t)(ff + 1 - src);
