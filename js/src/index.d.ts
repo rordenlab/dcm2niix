@@ -231,8 +231,9 @@ export interface FrameDecodeOptions {
 export interface FrameDecoder {
   /**
    * Decode one encapsulated frame (its item payload, no item header) to RGBA8, or with
-   * `output: 'samples'` to its samples. JPEG 2000 or JPEG-LS, 8-16-bit unsigned, 1 or 3
-   * components, at most 64 MB of input (else 'too-large'). The input is copied. Rejects with FrameDecodeError when dcm2niix
+   * `output: 'samples'` to its samples. JPEG 2000, JPEG-LS or lossless JPEG
+   * (single scan, no restart intervals; RGB 8-bit only), 8-16-bit unsigned,
+   * 1 or 3 components, at most 64 MB of input (else 'too-large'). The input is copied. Rejects with FrameDecodeError when dcm2niix
    * cannot decode the frame, with the signal's reason (by default a DOMException named
    * 'AbortError') when aborted, TypeError for an unknown output, or Error when the pool is busy, failed or terminated.
    * An aborted decode keeps counting toward maxPending until its worker finishes it.
