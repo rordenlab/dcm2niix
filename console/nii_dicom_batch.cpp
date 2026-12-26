@@ -5534,16 +5534,14 @@ int nii_createFilename(struct TDICOMdata dcm, char *niiFilename, struct TDCMopts
 					snprintf(newstr, PATH_MAX, zeroPad, dcm.seriesNum);
 					strcat(outname, newstr);
 					pos++; // e.g. %3f requires extra increment: skip both number and following character
-				}
-				if ((pos < strlen(inname)) && (toupper(inname[pos + 1]) == 'R')) {
+				} else if ((pos < strlen(inname)) && (toupper(inname[pos + 1]) == 'R')) {
 					char zeroPad[128] = {""};
 					snprintf(zeroPad, 128, "%%0%dd", f - '0');
 					snprintf(newstr, PATH_MAX, zeroPad, dcm.imageNum);
 					isImageNumReported = true;
 					strcat(outname, newstr);
 					pos++; // e.g. %3f requires extra increment: skip both number and following character
-				}
-				if ((pos < strlen(inname)) && (toupper(inname[pos + 1]) == 'Y') && (dcm.rawDataRunNumber >= 0)) {
+				} else if ((pos < strlen(inname)) && (toupper(inname[pos + 1]) == 'Y') && (dcm.rawDataRunNumber >= 0)) {
 					char zeroPad[128] = {""};
 					snprintf(zeroPad, 128, "%%0%dd", f - '0');
 					snprintf(newstr, PATH_MAX, zeroPad, dcm.rawDataRunNumber); // GE (0019,10A2) else (0020,0100)
