@@ -5541,11 +5541,13 @@ int nii_createFilename(struct TDICOMdata dcm, char *niiFilename, struct TDCMopts
 					isImageNumReported = true;
 					strcat(outname, newstr);
 					pos++; // e.g. %3f requires extra increment: skip both number and following character
-				} else if ((pos < strlen(inname)) && (toupper(inname[pos + 1]) == 'Y') && (dcm.rawDataRunNumber >= 0)) {
-					char zeroPad[128] = {""};
-					snprintf(zeroPad, 128, "%%0%dd", f - '0');
-					snprintf(newstr, PATH_MAX, zeroPad, dcm.rawDataRunNumber); // GE (0019,10A2) else (0020,0100)
-					strcat(outname, newstr);
+				} else if ((pos < strlen(inname)) && (toupper(inname[pos + 1]) == 'Y')) {
+					if (dcm.rawDataRunNumber >= 0) { // like %y, write nothing when there is no run number
+						char zeroPad[128] = {""};
+						snprintf(zeroPad, 128, "%%0%dd", f - '0');
+						snprintf(newstr, PATH_MAX, zeroPad, dcm.rawDataRunNumber); // GE (0019,10A2) else (0020,0100)
+						strcat(outname, newstr);
+					}
 					pos++; // e.g. %3f requires extra increment: skip both number and following character
 				}
 			}
