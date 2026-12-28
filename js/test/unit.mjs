@@ -121,4 +121,24 @@ const settled = (p) => p.then((v) => ['ok', v], (e) => ['err', e]);
   assert.equal(w.posted.length, 2, 'a bad output never reaches the worker');
   dec.terminate();
 }
+// Workers start on demand, up to the limit; one that died counts toward it.
+{
+  const before = fakeWorkers.length;
+  const started = () => fakeWorkers.length - before;
+  const dec = createFrameDecoder({ workers: 3 });
+  const [w] = fakeWorkers.slice(before);
+  const send = () => settled(dec.decode(new Uint8Array(8)));
+  send();
+  w.reply(w.posted[0]);
+  send();
+  assert.equal(started(), 1, 'decodes that do not overlap share a worker');
+  send();
+  send();
+  send();
+  assert.equal(started(), 3);
+  for (const d of fakeWorkers.slice(before)) d.onerror({ message: 'crashed' });
+  assert.equal((await send())[1].message, 'crashed');
+  assert.equal(started(), 3, 'dead workers are not replaced');
+  dec.terminate();
+}
 console.log('ok   createFrameDecoder pool accounting');

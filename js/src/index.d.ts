@@ -254,7 +254,7 @@ export interface FrameDecoder {
 }
 
 export interface FrameDecoderOptions {
-  /** Persistent workers, each with its own WASM instance. Default 2. */
+  /** Most persistent workers, each with its own WASM instance, started as decodes overlap. Default 2. */
   workers?: number;
   /** Decodes in flight before decode() rejects. Default 256. */
   maxPending?: number;

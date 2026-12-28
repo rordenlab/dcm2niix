@@ -40,7 +40,8 @@ export function createFrameDecoderFactory(defaultCreateWorker) {
           settle(job, false, error);
         }
     };
-    for (let i = 0; i < Math.max(1, workers); i++) {
+    // The first worker starts now, the others when a job finds every live one busy.
+    const start = () => {
       const slot = { worker: createWorker(), busy: 0, dead: null };
       slot.worker.onmessage = (e) => {
         const data = e.data;
@@ -60,7 +61,9 @@ export function createFrameDecoderFactory(defaultCreateWorker) {
         fail(slot, new Error(e.message || "dcm2niix frame worker failed (Vite dev: set optimizeDeps.exclude: ['@niivue/dcm2niix'], or pass createWorker)"));
       };
       pool.push(slot);
-    }
+      return slot;
+    };
+    start();
 
     /**
      * Decode one frame's codestream (item payload only) to RGBA8, or with output 'samples' to
@@ -81,7 +84,7 @@ export function createFrameDecoderFactory(defaultCreateWorker) {
       return submit(profile, signal, (id, copy) => ({ id, kind: 'icc', bytes: copy, size }));
     };
 
-    // Queue one job on the least busy live worker; `message` builds what it posts.
+    // Queue one job on the least busy live worker, or a new one; `message` builds what it posts.
     const submit = (bytes, signal, message) =>
       new Promise((resolve, reject) => {
         if (closed) return reject(new Error('frame decoder terminated'));
@@ -96,8 +99,9 @@ export function createFrameDecoderFactory(defaultCreateWorker) {
           return reject(err);
         }
         const live = pool.filter((s) => !s.dead);
-        if (!live.length) return reject(pool[0].dead);
-        const slot = live.reduce((a, b) => (b.busy < a.busy ? b : a));
+        let slot = live.length ? live.reduce((a, b) => (b.busy < a.busy ? b : a)) : null;
+        if ((!slot || slot.busy) && pool.length < workers) slot = start();
+        if (!slot) return reject(pool[0].dead);
         const id = nextId++;
         const job = { resolve, reject, slot, signal, onAbort: null };
         pending.set(id, job);

@@ -78,7 +78,7 @@ decoder.terminate(); // when the slide closes
 
 | Option | |
 |---|---|
-| `workers` | persistent workers, each with its own WASM instance (~32 MB); default 2 |
+| `workers` | most persistent workers, each with its own WASM instance (~32 MB); default 2. One starts with the decoder, the others when a decode finds every running one busy |
 | `maxPending` | decodes in flight before `decode` rejects with a busy error; default 256 |
 | `createWorker` | advanced: supply your own `Worker` running `frame-worker.jpeg.js` |
 | `decode(…, { photometric })` | DICOM PhotometricInterpretation (`null` or absent is fine); where it disagrees with the codestream, the codestream wins (ICT/RCT inverted by the codec are not converted again) |
