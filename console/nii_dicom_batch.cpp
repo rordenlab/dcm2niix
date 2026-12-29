@@ -6193,7 +6193,7 @@ int nii_saveMGH(char *niiFilename, struct nifti_1_header hdr, unsigned char *im,
 	// fill the footer
 	TmghFooter footer;
 	footer.TR = d.TR;
-	footer.FlipAngle = d.flipAngle;
+	footer.FlipAngle = d.flipAngle * M_PI / 180.0; // MGH stores radians, DICOM degrees
 	footer.TE = d.TE;
 	footer.TI = d.TI;
 	const bool isSwap = littleEndianPlatform(); // mgh data ALWAYS big endian!
