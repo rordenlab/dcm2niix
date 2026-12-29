@@ -179,7 +179,8 @@ int checkUpToDate() {
 // check first 13 characters, e.g. "v1.0.20171204"
 #define versionChars 13
 	FILE *pipe = popen(SHELLSCRIPT, "r");
-	char ch, gitvers[versionChars + 1];
+	int ch;
+	char gitvers[versionChars + 1];
 	int n = 0;
 	int nMatch = 0;
 	while ((ch = fgetc(pipe)) != EOF) {
