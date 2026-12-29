@@ -163,7 +163,7 @@ static inline bool usesGenericGeometry(int manufacturer) {
 #define kDIXON_FAT 2
 #define kDIXON_IN_PHASE 3
 #define kDIXON_OUT_PHASE 4
-static const char *const kDixonRec[] = {"", "water", "fat", "inphase", "outphase"}; // BIDS rec- value per kDIXON_*
+static const char kDixonRec[][9] = {"", "water", "fat", "inphase", "outphase"}; // BIDS rec- value per kDIXON_*
 
 // 0043,10A3  ---: PSEUDOCONTINUOUS
 // 0043,10A4  ---: 3D pulsed continuous ASL technique
