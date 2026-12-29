@@ -6196,9 +6196,9 @@ int nii_saveMGH(char *niiFilename, struct nifti_1_header hdr, unsigned char *im,
 	footer.FlipAngle = d.flipAngle;
 	footer.TE = d.TE;
 	footer.TI = d.TI;
-#ifdef __LITTLE_ENDIAN__ // mgh data ALWAYS big endian!
-	nifti_swap_4bytes(4, &footer.TR);
-#endif
+	const bool isSwap = littleEndianPlatform(); // mgh data ALWAYS big endian!
+	if (isSwap)
+		nifti_swap_4bytes(4, &footer.TR);
 	// fill the header
 	Tmgh mgh;
 	mgh.version = 1;
@@ -6249,19 +6249,18 @@ int nii_saveMGH(char *niiFilename, struct nifti_1_header hdr, unsigned char *im,
 	mgh.cr = hdr.srow_x[0] * vec[0] + hdr.srow_x[1] * vec[1] + hdr.srow_x[2] * vec[2] + hdr.srow_x[3];
 	mgh.ca = hdr.srow_y[0] * vec[0] + hdr.srow_y[1] * vec[1] + hdr.srow_y[2] * vec[2] + hdr.srow_y[3];
 	mgh.cs = hdr.srow_z[0] * vec[0] + hdr.srow_z[1] * vec[1] + hdr.srow_z[2] * vec[2] + hdr.srow_z[3];
-#ifdef __LITTLE_ENDIAN__ // mgh data ALWAYS big endian!
-	nifti_swap_4bytes(7, &mgh.version);
-	nifti_swap_2bytes(1, &mgh.goodRASFlag);
-	nifti_swap_4bytes(15, &mgh.spacingX);
-#endif
+	if (isSwap) {
+		nifti_swap_4bytes(7, &mgh.version);
+		nifti_swap_2bytes(1, &mgh.goodRASFlag);
+		nifti_swap_4bytes(15, &mgh.spacingX);
+	}
 	for (int i = 0; i < kMGHpad; i++)
 		mgh.pad[i] = 0;
 	// write the data
 	char fname[2048] = {""};
 	strcpy(fname, niiFilename);
-#ifdef __LITTLE_ENDIAN__		// mgh data ALWAYS big endian!
-	swapEndian(&hdr, im, true); // byte-swap endian (e.g. little->big)
-#endif
+	if (isSwap)
+		swapEndian(&hdr, im, true); // byte-swap endian (e.g. little->big)
 	int mghErr = 0;
 	if (isGz) {
 		strcat(fname, ".mgz");
@@ -6282,9 +6281,8 @@ int nii_saveMGH(char *niiFilename, struct nifti_1_header hdr, unsigned char *im,
 			}
 		}
 	}
-#ifdef __LITTLE_ENDIAN__		 // mgh data ALWAYS big endian!
-	swapEndian(&hdr, im, false); // unswap: restore caller's image (even on error)
-#endif
+	if (isSwap)
+		swapEndian(&hdr, im, false); // unswap: restore caller's image (even on error)
 	if (mghErr) {
 		printError("Unable to write %s (disk full?)\n", fname);
 		return EXIT_FAILURE;
