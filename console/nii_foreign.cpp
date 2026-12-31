@@ -154,7 +154,8 @@ unsigned char *readEcat7(const char *fname, struct TDICOMdata *dcm, struct nifti
 		n = fread(&mhdr, sizeof(mhdr), 1, f);
 	if (!f || n != 1) {
 		printMessage("Problem reading ECAT7 file!\n");
-		fclose(f);
+		if (f)
+			fclose(f);
 		return NULL;
 	}
 	if ((mhdr.magic[0] != 'M') || (mhdr.magic[1] != 'A') || (mhdr.magic[2] != 'T') || (mhdr.magic[3] != 'R') || (mhdr.magic[4] != 'I') || (mhdr.magic[5] != 'X')) {

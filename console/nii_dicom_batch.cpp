@@ -525,6 +525,10 @@ void nii_saveText(char pathoutname[], struct TDICOMdata d, struct TDCMopts opts,
 	strcat(txtname, ".txt");
 	// printMessage("Saving text %s\n",txtname);
 	FILE *fp = fopen(txtname, "w");
+	if (fp == NULL) {
+		printError("Unable to write %s\n", txtname);
+		return;
+	}
 	fprintf(fp, "%s\tField Strength:\t%g\tProtocolName:\t%s\tScanningSequence00180020:\t%s\tTE:\t%g\tTR:\t%g\tSeriesNum:\t%ld\tAcquNum:\t%d\tImageNum:\t%d\tImageComments:\t%s\tDateTime:\t%f\tName:\t%s\tConvVers:\t%s\tDoB:\t%s\tGender:\t%c\tAge:\t%s\tDimXYZT:\t%d\t%d\t%d\t%d\tCoil:\t%d\tEchoNum:\t%d\tOrient(6)\t%g\t%g\t%g\t%g\t%g\t%g\tbitsAllocated\t%d\tInputName\t%s\n",
 			pathoutname, d.fieldStrength, d.protocolName, d.scanningSequence, d.TE, d.TR, d.seriesNum, d.acquNum, d.imageNum, d.imageComments,
 			d.dateTime, d.patientName, kDCMvers, d.patientBirthDate, d.patientSex, d.patientAge, h->dim[1], h->dim[2], h->dim[3], h->dim[4],
@@ -1092,18 +1096,23 @@ int geProtocolBlock(const char *filename, int geOffset, int geLength, int isVerb
 	}
 	fseek(pFile, geOffset, SEEK_SET);
 	uint8_t *pCmp = (uint8_t *)malloc(geLength); // uint8_t -> mz_uint8
-	if (pCmp == NULL)
+	if (pCmp == NULL) {
+		fclose(pFile);
 		return ret;
+	}
 	size_t result = fread(pCmp, 1, geLength, pFile);
-	if ((int)result != geLength)
+	fclose(pFile);
+	if ((int)result != geLength) {
+		free(pCmp);
 		return ret;
+	}
 	int cmpSz = geLength;
 	// http://www.forensicswiki.org/wiki/Gzip
 	//  always little endia! http://www.onicos.com/staff/iz/formats/gzip.html
-	if (cmpSz < 20)
-		return ret;
-	if ((pCmp[0] != 31) || (pCmp[1] != 139) || (pCmp[2] != 8))
+	if ((pCmp[0] != 31) || (pCmp[1] != 139) || (pCmp[2] != 8)) {
+		free(pCmp);
 		return ret; // check signature and deflate algorithm
+	}
 	uint8_t flags = pCmp[3];
 	bool isFNAME = ((flags & 0x08) == 0x08);
 	bool isFCOMMENT = ((flags & 0x10) == 0x10);
@@ -1119,6 +1128,10 @@ int geProtocolBlock(const char *filename, int geOffset, int geLength, int isVerb
 			if (pCmp[hdrSz] == 0)
 				break;
 		hdrSz++;
+	}
+	if (hdrSz > cmpSz - 8) { // unterminated string: no room for the 8 byte gzip trailer
+		free(pCmp);
+		return ret;
 	}
 	uint32_t unCmpSz = ((uint32_t)pCmp[cmpSz - 4]) + ((uint32_t)pCmp[cmpSz - 3] << 8) + ((uint32_t)pCmp[cmpSz - 2] << 16) + ((uint32_t)pCmp[cmpSz - 1] << 24);
 	// printf(">> %d %d %zu %zu %zu\n", isFNAME, isFCOMMENT, cmpSz, unCmpSz, hdrSz);
@@ -4030,6 +4043,10 @@ int *nii_saveDTI(char pathoutname[], int nConvert, struct TDCMsort dcmSort[], st
 		strcpy(txtname, pathoutname);
 		strcat(txtname, ".bval");
 		FILE *fp = fopen(txtname, "w");
+		if (fp == NULL) {
+			printError("Unable to write %s\n", txtname);
+			return NULL;
+		}
 		for (int i = 0; i < (numVol); i++)
 			fprintf(fp, "%d%c", 0, sep);
 		fprintf(fp, "\n");
@@ -4038,6 +4055,10 @@ int *nii_saveDTI(char pathoutname[], int nConvert, struct TDCMsort dcmSort[], st
 		strcpy(txtname, pathoutname);
 		strcat(txtname, ".bvec");
 		fp = fopen(txtname, "w");
+		if (fp == NULL) {
+			printError("Unable to write %s\n", txtname);
+			return NULL;
+		}
 		for (int v = 0; v < (3); v++) {
 			for (int i = 0; i < (numVol); i++)
 				fprintf(fp, "%d%c", 0, sep);
@@ -7067,6 +7088,8 @@ int nii_savebnii(char *bniifile, struct nifti_1_header hdr, unsigned char *im, s
 						fwrite(compressed, 1, compressedbytes, fp);
 					} else {
 						printError("Failed to compress data stream, error code=%d, status code=%d\n", ret, status);
+						fclose(fp);
+						remove(bniifile);
 						return EXIT_FAILURE;
 					}
 					if (compressed)
@@ -7079,7 +7102,12 @@ int nii_savebnii(char *bniifile, struct nifti_1_header hdr, unsigned char *im, s
 			}
 		}
 	}
-	fclose(fp);
+	bool isWriteError = ferror(fp) != 0;
+	if ((fclose(fp) != 0) || isWriteError) {
+		printError("Unable to write %s (disk full?)\n", bniifile);
+		remove(bniifile);
+		return EXIT_FAILURE;
+	}
 	return EXIT_SUCCESS;
 }
 
@@ -10272,6 +10300,7 @@ void loadOverlay(char *imgname, unsigned char *img, int offset, int x, int y, in
 	long fileLen = ftell(file);
 	if (fileLen < (int)(imgszRead + offset)) {
 		printWarning("File not large enough to store overlay: %s\n", imgname);
+		fclose(file);
 		return;
 	}
 	fseek(file, (long)offset, SEEK_SET);
@@ -12340,6 +12369,7 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 						printMessage("Unable to equalize slice distances: slice order not consistently ascending.\n");
 						printMessage("First spatial position repeated %d times\n", slicePositionRepeats);
 						printError(" Recompiling with '-DmyInstanceNumberOrderIsNotSpatial' might help.\n");
+						free(imgM);
 						return EXIT_FAILURE;
 					}
 #endif
@@ -12405,8 +12435,10 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 				// time = time2;
 				// if (headerDcm2Nii(dcmList[indx], &hdrI) == EXIT_FAILURE) return EXIT_FAILURE;
 				img = nii_loadImgXL(nameList->str[indx], &hdrI, dcmList[indx], iVaries, opts.compressFlag, opts.isVerbose, dti4D);
-				if (img == NULL)
+				if (img == NULL) {
+					free(imgM);
 					return EXIT_FAILURE;
+				}
 				if ((hdr0.dim[1] != hdrI.dim[1]) || (hdr0.dim[2] != hdrI.dim[2]) || (hdr0.bitpix != hdrI.bitpix)) {
 					printError("Image dimensions differ %s %s", nameList->str[dcmSort[0].indx], nameList->str[indx]);
 					free(imgM);
@@ -12442,6 +12474,7 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 	if (opts.isIgnoreDerivedAnd2D && !ok) {
 		if (opts.isVerbose > 1)
 			printMessage("Ignoring derived image(s) of series %ld %s\n", dcmList[indx].seriesNum, nameList->str[indx]);
+		free(imgM);
 		return EXIT_SUCCESS;
 	}
 	int sliceDir = sliceTimingCore(dcmSort, dcmList, &hdr0, opts.isVerbose, nameList->str[dcmSort[0].indx], nConvert, opts);
@@ -12481,8 +12514,10 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 			if (isSameDouble(opts.seriesNumber[i], seriesNum))
 				break;
 		}
-		if (i == opts.numSeries)
+		if (i == opts.numSeries) {
+			free(imgM);
 			return EXIT_SUCCESS;
+		}
 	}
 #else
 	// opts.numSeries equals to 1
@@ -12616,6 +12651,9 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 		if (nVol < 1) {
 			printError("Series %d does not exist\n", segVol);
 			removeBIDSSidecar(bidsPathoutname);
+#ifndef USING_DCM2NIIXFSWRAPPER
+			free(imgM);
+#endif
 			free(slicePos);
 			return EXIT_FAILURE;
 		}
@@ -12644,6 +12682,9 @@ int saveDcm2NiiCore(int nConvert, struct TDCMsort dcmSort[], struct TDICOMdata d
 	for (int i = 0; i < nConvert; ++i)
 		dcmList[dcmSort[i].indx].converted2NII = 1;
 	if (opts.numSeries < 0) { // report series number but do not convert
+#ifndef USING_DCM2NIIXFSWRAPPER
+		free(imgM);
+#endif
 		free(slicePos);
 		int segVolEcho = segVol;
 		if ((dcmList[dcmSort[0].indx].echoNum > 1) && (segVolEcho <= 0))
@@ -15485,7 +15526,7 @@ size_t fileBytes(const char *fname) {
 
 int searchDirForDICOM(char *path, struct TSearchList *nameList, int maxDepth, int depth, struct TDCMopts *opts) {
 	int ret = kEXIT_NOMINAL;
-	tinydir_dir dir;
+	tinydir_dir dir = {}; // tinydir_open leaves dir unset if path is too long
 	tinydir_open(&dir, path);
 	while (dir.has_next) {
 		tinydir_file file;
@@ -16332,7 +16373,7 @@ int nii_loadDirOneDirAtATime(char *path, struct TDCMopts *opts, int maxDepth, in
 	int ret = nii_loadDirCore(path, opts);
 	if (ret == EXIT_FAILURE)
 		return ret;
-	tinydir_dir dir;
+	tinydir_dir dir = {}; // tinydir_open leaves dir unset if path is too long
 	tinydir_open(&dir, path);
 	while (dir.has_next) {
 		tinydir_file file;
@@ -16344,8 +16385,10 @@ int nii_loadDirOneDirAtATime(char *path, struct TDCMopts *opts, int maxDepth, in
 		strcat(filename, file.name);
 		if ((file.is_dir) && (depth < maxDepth) && (file.name[0] != '.')) {
 			int retSub = nii_loadDirOneDirAtATime(filename, opts, maxDepth, depth + 1);
-			if (retSub == EXIT_FAILURE)
+			if (retSub == EXIT_FAILURE) {
+				tinydir_close(&dir);
 				return retSub;
+			}
 			if (retSub == EXIT_SUCCESS)
 				ret = retSub;
 		}
