@@ -6528,13 +6528,15 @@ int nii_saveNRRD(char *niiFilename, struct nifti_1_header hdr, unsigned char *im
 		LOAD_MAT33(s, hdr.srow_x[0], hdr.srow_x[1], hdr.srow_x[2],
 				   hdr.srow_y[0], hdr.srow_y[1], hdr.srow_y[2],
 				   hdr.srow_z[0], hdr.srow_z[1], hdr.srow_z[2]);
-		mat33 mf = nifti_mat33_mul(inv, s);
+		mat33 mf = nifti_mat33_mul(s, inv); // scale columns (image axes), so each is a unit vector
 		fprintf(fp, "measurement frame: (%g,%g,%g) (%g,%g,%g) (%g,%g,%g)\n",
 				mf.m[0][0], mf.m[1][0], mf.m[2][0],
 				mf.m[0][1], mf.m[1][1], mf.m[2][1],
 				mf.m[0][2], mf.m[1][2], mf.m[2][2]);
 		// modality tag
 		fprintf(fp, "modality:=DWMRI\n");
+		// bvecs follow the FSL convention: x is negated if the image axes are right-handed (e.g. "-y n")
+		float xSign = (nifti_mat33_determ(s) > 0.0) ? -1.0 : 1.0;
 		float b_max = 0.0;
 		for (int i = 0; i < numDTI; i++)
 			if (dti4D->S[i].V[0] > b_max)
@@ -6558,7 +6560,7 @@ int nii_saveNRRD(char *niiFilename, struct nifti_1_header hdr, unsigned char *im
 				else
 					fprintf(fp, "DWMRI_gradient_%04d:=isotropic b=%g\n", i, dti4D->S[i].V[0]);
 			} else
-				fprintf(fp, "DWMRI_gradient_%04d:=%.17g %.17g %.17g\n", i, factor * dti4D->S[i].V[1], factor * dti4D->S[i].V[2], factor * dti4D->S[i].V[3]);
+				fprintf(fp, "DWMRI_gradient_%04d:=%.17g %.17g %.17g\n", i, xSign * factor * dti4D->S[i].V[1], factor * dti4D->S[i].V[2], factor * dti4D->S[i].V[3]);
 			// printf("%g = %g %g %g>>>>\n",dti4D->S[i].V[0], dti4D->S[i].V[1],dti4D->S[i].V[2],dti4D->S[i].V[3]);
 		}
 	}
