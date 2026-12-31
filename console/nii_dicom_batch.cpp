@@ -6388,7 +6388,7 @@ int nii_saveNRRD(char *niiFilename, struct nifti_1_header hdr, unsigned char *im
 	fprintf(fp, "\n");
 	// thicknesses
 	if ((d.zThick > 0.0) && (nDim >= 3)) {
-		fprintf(fp, "thicknesses: NaN NaN %g", d.zThick);
+		fprintf(fp, "thicknesses:%s NaN NaN %g", (hdr.datatype == DT_RGB24) ? " NaN" : "", d.zThick);
 		int n = 3;
 		while (n < nDim) {
 			fprintf(fp, " NaN");
