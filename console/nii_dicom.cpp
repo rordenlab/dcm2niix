@@ -3196,9 +3196,9 @@ struct TDICOMdata nii_readParRec(char *parname, int isVerbose, struct TDTI4D *dt
 				if (bval < 0)
 					bval = 0; // old v4 does not have this tag
 				if (isADC)
-					vol = vol + (volStep * maxNumberOfDiffusionValues * maxNumberOfGradientOrients) + bval;
+					vol = vol + (volStep * ((maxNumberOfDiffusionValues * maxNumberOfGradientOrients) + bval));
 				else
-					vol = vol + (volStep * grad) + (bval * maxNumberOfGradientOrients);
+					vol = vol + (volStep * (grad + (bval * maxNumberOfGradientOrients)));
 
 				volStep = volStep * (maxNumberOfDiffusionValues + 1) * maxNumberOfGradientOrients;
 				// if (slice == 1) printMessage("vol %d step %d bVal %d bVec %d isADC %d nbVal %d nGrad %d\n", vol, volStep, (int) cols[kbvalNumber], (int)cols[kGradientNumber], isADC, maxNumberOfDiffusionValues, maxNumberOfGradientOrients);
