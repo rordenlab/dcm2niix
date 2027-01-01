@@ -9955,6 +9955,7 @@ void sliceTimingGE(struct TDICOMdata *d, const char *filename, struct TDCMopts o
 		if (groupDelay > 0) {
 			d->TR += groupDelay;
 			d->groupDelay = groupDelay;
+			hdr->pixdim[4] = d->TR / 1000.0; // NIfTI header must match BIDS RepetitionTime
 		}
 		// EPI Multi-Phase (epi) with Variable Delays (Unsupported)
 		if (groupDelay < -0.5) {
